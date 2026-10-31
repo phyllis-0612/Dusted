@@ -218,6 +218,30 @@ html body #dusted-root .d-tab.is-on {
 
 html body #dusted-root .d-toolbar { padding: 8px 20px 10px; display: flex; flex-direction: column; gap: 10px; }
 
+html body #dusted-root .d-chat-filter {
+    display: flex; align-items: center; gap: 12px; font-size: 13px;
+    color: var(--d-muted) !important;
+}
+
+html body #dusted-root .d-chat-filter select {
+    flex: 1; min-width: 0; height: 44px; padding: 0 10px; border-radius: 12px;
+    border: 1px solid var(--d-input-border) !important;
+    background: var(--d-input-bg) !important; color: var(--d-text) !important;
+    -webkit-text-fill-color: var(--d-text) !important;
+}
+
+html body #dusted-root .d-chat-filter option {
+    background: var(--d-surface) !important; color: var(--d-text) !important;
+}
+
+html body #dusted-root .d-chat-notice {
+    padding: 12px; margin: 8px 0; border-radius: 12px; font-size: 13px;
+    background: var(--d-soft-bg) !important; color: var(--d-text) !important;
+    overflow-wrap: anywhere;
+}
+
+html body #dusted-root .d-chat-entry { width: 100%; margin: 8px 0; }
+
 html body #dusted-root .d-search {
     display: flex;
     align-items: center;
@@ -715,3 +739,4 @@ html body #dusted-root .d-tab {
     white-space: nowrap !important;
     line-height: 1 !important;
 }
+

@@ -143,6 +143,7 @@ function presetCurrent(apiId) {
 
 const TABS = [
     ['chars', '角色卡'],
+    ['chats', '聊天记录'],
     ['worlds', '世界书'],
     ['personas', '人设'],
     ['bgs', '背景'],
@@ -155,7 +156,12 @@ const S = {
     select: false,
     selected: new Set(),
     search: '',
-    onlyIdle: { chars: false, worlds: false, personas: false },
+    onlyIdle: { chars: false, chats: false, worlds: false, personas: false },
+    chatAvatar: null,
+    chatLists: new Map(),
+    chatLoads: new Map(),
+    chatErrors: new Map(),
+    chatEpoch: 0,
     sortSize: false,
     settings: null,
     worldNames: [],
@@ -297,6 +303,121 @@ function worldRefs(excludeAvatars = new Set()) {
     return refs;
 }
 
+/* ---------------- 聊天记录：只读取索引，不下载正文 ---------------- */
+
+const chatStem = name => String(name).replace(/\.jsonl$/i, '');
+const chatId = (avatar, file) => JSON.stringify([avatar, file]);
+
+function chatSize(value) {
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+    const match = String(value || '').trim().match(/^(\d+(?:\.\d+)?)\s*(B|Bytes?|[KMGT]i?B)$/i);
+    if (!match) return null;
+    const unit = match[2].toUpperCase();
+    const power = ['K', 'M', 'G', 'T'].indexOf(unit[0]) + 1;
+    return Number(match[1]) * (1024 ** power);
+}
+
+function chatTime(value) {
+    if (value == null || value === '') return null;
+    let stamp = typeof value === 'number' || /^\d{11,}$/.test(String(value)) ? Number(value) : Date.parse(String(value));
+    // 酒馆旧版 send_date：2024-1-2 @03h 04m 05s 006ms。
+    if (!Number.isFinite(stamp)) {
+        const m = String(value).match(/^(\d{4})-(\d{1,2})-(\d{1,2})\s*@\s*(\d{1,2})h\s*(\d{1,2})m\s*(\d{1,2})s(?:\s*(\d+)ms)?/);
+        if (m) stamp = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +(m[7] || 0)).getTime();
+    }
+    return Number.isFinite(stamp) ? stamp : null;
+}
+
+function chatTimeText(stamp) {
+    return stamp == null ? '时间未提供' : new Date(stamp).toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+}
+
+function chatSizeText(record) {
+    return record.size == null ? '大小未提供' : record.size === 0 ? '0 B' : `约 ${fmtSize(record.size)}`;
+}
+
+function chatLock(record) {
+    const ctx = C();
+    if (ctx.groupId != null && String(ctx.groupId) !== '') return '';
+    if (record.avatar !== currentCharAvatar()) return '';
+    const current = ctx.chatId ?? ctx.getCurrentChatId?.() ?? ctx.characters?.[Number(ctx.characterId)]?.chat;
+    if (current == null || current === '') return '无法确认当前窗口，请先切到其他角色再清理';
+    return chatStem(current) === chatStem(record.file) ? '当前正在打开的聊天，请切换窗口后再删除' : '';
+}
+
+async function readCharacterChats(avatar) {
+    const data = await getJSON('/api/characters/chats', { avatar_url: avatar });
+    if (!data || typeof data !== 'object' || data.error) throw new Error('未能读取聊天目录，可能尚未创建聊天；请刷新重试');
+    const values = Array.isArray(data) ? data : Object.values(data);
+    const records = new Map();
+    for (const entry of values) {
+        if (!entry?.file_name) continue;
+        const file = String(entry.file_name);
+        if (!/\.jsonl$/i.test(file) || /[\\/\0]/.test(file)) throw new Error('聊天文件名异常，已停止读取');
+        const record = { id: chatId(avatar, file), avatar, file, size: chatSize(entry.file_size),
+            time: chatTime(entry.last_mes), count: Number.isFinite(entry.chat_items) ? entry.chat_items : null };
+        records.set(record.id, record);
+    }
+    return [...records.values()];
+}
+
+function refreshChatUI() {
+    if (root && S.tab === 'chats' && !S.busy) { renderList(); renderHeader(); }
+}
+
+async function loadChatIndex(avatar, refresh = false) {
+    if (S.chatLoads.has(avatar)) return S.chatLoads.get(avatar);
+    if (!refresh && S.chatLists.has(avatar)) return S.chatLists.get(avatar);
+    const epoch = S.chatEpoch;
+    const request = (async () => {
+        try {
+            const records = await readCharacterChats(avatar);
+            if (epoch === S.chatEpoch) { S.chatLists.set(avatar, records); S.chatErrors.delete(avatar); }
+            return records;
+        } catch (error) {
+            if (epoch === S.chatEpoch) { S.chatLists.delete(avatar); S.chatErrors.set(avatar, error.message); }
+            throw error;
+        } finally {
+            if (S.chatLoads.get(avatar) === request) S.chatLoads.delete(avatar);
+            if (epoch === S.chatEpoch) refreshChatUI();
+        }
+    })();
+    S.chatLoads.set(avatar, request);
+    refreshChatUI();
+    return request;
+}
+
+function chatCharacters() {
+    return C().characters.filter(c => c?.avatar && (!S.chatAvatar || c.avatar === S.chatAvatar));
+}
+
+async function loadChatFilter(refresh = false) {
+    const chars = chatCharacters();
+    await pool(chars, 2, c => loadChatIndex(c.avatar, refresh));
+}
+
+function showChats(avatar = null) {
+    hideSheet();
+    S.tab = 'chats';
+    if (avatar !== null) S.chatAvatar = avatar;
+    else if (S.chatAvatar === null) S.chatAvatar = currentCharAvatar() || C().characters.find(c => c?.avatar)?.avatar || '';
+    if (S.chatAvatar && !C().characters.some(c => c?.avatar === S.chatAvatar)) S.chatAvatar = '';
+    S.select = false; S.selected.clear(); S.search = '';
+    renderAll();
+    void loadChatFilter();
+}
+
+function chatReadStatus() {
+    const chars = chatCharacters();
+    const loading = chars.filter(c => S.chatLoads.has(c.avatar)).length;
+    const errors = chars.filter(c => S.chatErrors.has(c.avatar));
+    return `${loading ? '<div class="d-hint" role="status">正在读取聊天索引…</div>' : ''}`
+        + (errors.length ? `<div class="d-chat-notice" role="status">${errors.slice(0, 3).map(c => `${esc(c.name || c.avatar)}：${esc(S.chatErrors.get(c.avatar))}`).join('<br>')}
+            ${errors.length > 3 ? `<br>另有 ${errors.length - 3} 个角色读取失败` : ''}<br>读取失败的角色不计入当前数量与大小，可点“刷新记录”重试。</div>` : '');
+}
+
 /* ---------------- 各分区条目 ---------------- */
 
 function itemsFor(tab) {
@@ -315,6 +436,16 @@ function itemsFor(tab) {
                     idle, size, badge: idle ? '闲置' : '',
                     locked: c.avatar === cur ? '正在聊天中，先切到别的角色再删' : '',
                 };
+            });
+        }
+        case 'chats': {
+            const records = chatCharacters().flatMap(c => (S.chatLists.get(c.avatar) || []).map(record => ({ ...record, character: c.name || c.avatar })));
+            return records.map(record => {
+                const locked = chatLock(record);
+                const idle = record.time != null && Date.now() - record.time > IDLE_DAYS * DAY;
+                return { ...record, name: chatStem(record.file), idle, locked,
+                    badge: locked ? '当前窗口' : idle ? '90 天前' : '',
+                    meta: `${record.character} · ${chatTimeText(record.time)} · ${chatSizeText(record)}` };
             });
         }
         case 'worlds': {
@@ -379,7 +510,8 @@ function visibleItems() {
     const q = S.search.trim().toLowerCase();
     if (q) items = items.filter((x) => x.name.toLowerCase().includes(q) || String(x.meta).toLowerCase().includes(q));
     if (S.onlyIdle[S.tab]) items = items.filter((x) => x.idle);
-    if (S.tab === 'chars' && S.sortSize) items.sort((a, b) => b.size - a.size);
+    if (['chars', 'chats'].includes(S.tab) && S.sortSize) items.sort((a, b) => (b.size ?? -1) - (a.size ?? -1));
+    else if (S.tab === 'chats') items.sort((a, b) => (a.time ?? Infinity) - (b.time ?? Infinity) || a.id.localeCompare(b.id));
     return items;
 }
 
@@ -479,6 +611,7 @@ class Backup {
 async function planFor(tab, ids) {
     switch (tab) {
         case 'chars': return planChars(ids);
+        case 'chats': return planChats(ids);
         case 'worlds': return planWorlds(ids);
         case 'personas': return planPersonas(ids);
         case 'bgs': return planBgs(ids);
@@ -490,6 +623,66 @@ async function planFor(tab, ids) {
 function nameList(names, unit) {
     if (names.length === 1) return `「${names[0]}」`;
     return ` ${names.length} ${unit}`;
+}
+
+async function planChats(ids) {
+    const cached = itemsFor('chats');
+    const selected = [...new Set(ids)].map(id => cached.find(r => r.id === id));
+    if (!selected.length || selected.some(r => !r)) throw new Error('聊天列表已改变，请刷新后重新选择');
+    const avatars = [...new Set(selected.map(r => r.avatar))];
+    const latest = [];
+    for (const avatar of avatars) latest.push(...await readCharacterChats(avatar));
+    for (const record of selected) {
+        if (!latest.some(r => r.id === record.id)) throw new Error('所选聊天已不存在，请刷新后重新选择');
+        const locked = chatLock(record);
+        if (locked) throw new Error(locked);
+    }
+    const records = selected.map(r => ({ ...r, ...latest.find(fresh => fresh.id === r.id) }));
+    const knownSize = records.reduce((n, r) => n + (r.size || 0), 0);
+    return {
+        title: `删除 ${records.length} 个聊天记录？`, size: knownSize, sizeUnknown: records.some(r => r.size == null),
+        gone: records.map(r => ({ label: `「${r.character}」· ${chatStem(r.file)}`, meta: `${chatTimeText(r.time)} · ${chatSizeText(r)}` })),
+        kept: [{ label: '角色卡与世界书', reason: '只清理选中的聊天文件' }],
+        note: '聊天内的结绳注入记忆、事件脉络、压缩备份会随聊天一起删除。世界书模式的总结、导出的世界书备份会保留。图片、音频和酒馆自动备份不在本次清理与空间统计范围内。',
+        backup: async (bk, step) => {
+            for (const record of records) {
+                step(`备份「${record.character}」的聊天`);
+                const data = await getJSON('/api/chats/export', { avatar_url: record.avatar, file: record.file,
+                    is_group: false, format: 'jsonl', exportfilename: record.file });
+                if (typeof data?.result !== 'string') throw new Error('未获得完整聊天备份，已停止删除');
+                bk.add(`聊天记录/${safeName(record.avatar)}/${safeName(record.file)}`, data.result);
+            }
+        },
+        run: async step => {
+            for (const record of records) {
+                const locked = chatLock(record);
+                if (locked) throw new Error(locked);
+                step(`删除「${record.character}」· ${chatStem(record.file)}`);
+                // 不解析响应体：旧版酒馆返回纯文本 ok，新版返回 JSON。
+                await post('/api/chats/delete', { avatar_url: record.avatar, chatfile: record.file });
+            }
+        },
+        verify: async () => {
+            const fails = [];
+            for (const avatar of avatars) {
+                try {
+                    const left = await readCharacterChats(avatar);
+                    S.chatLists.set(avatar, left); S.chatErrors.delete(avatar);
+                    for (const record of records.filter(r => r.avatar === avatar)) {
+                        if (left.some(r => r.id === record.id)) fails.push(`${record.character} · ${record.file}`);
+                    }
+                } catch (error) {
+                    S.chatLists.delete(avatar); S.chatErrors.set(avatar, error.message);
+                    fails.push(`无法核对「${records.find(r => r.avatar === avatar).character}」的聊天目录，请刷新后确认`);
+                }
+            }
+            const refresh = C().getCharacters || internals.script?.getCharacters;
+            if (typeof refresh === 'function') {
+                try { await refresh(); } catch (error) { console.warn('[Dusted] 角色卡统计刷新失败', error); }
+            }
+            return fails;
+        },
+    };
 }
 
 async function planChars(ids) {
@@ -833,6 +1026,8 @@ function hardenLayout() {
 
 async function openPanel() {
     if (root) return;
+    S.chatEpoch++;
+    S.chatLists.clear(); S.chatLoads.clear(); S.chatErrors.clear();
     root = document.createElement('div');
     root.id = 'dusted-root';
     root.innerHTML = `
@@ -860,9 +1055,12 @@ async function openPanel() {
     }
     renderAll();
     scanCharacters();
+    if (S.tab === 'chats') showChats();
 }
 
 function closePanel() {
+    if (S.busy) return;
+    S.chatEpoch++;
     root?.remove();
     root = null;
     S.select = false;
@@ -885,11 +1083,16 @@ function renderHeader() {
         h.innerHTML = `
             <button class="d-textbtn" data-act="cancel-select">取消</button>
             <div class="d-title-sm">已选 ${S.selected.size} 项</div>
-            <button class="d-textbtn d-accent-text" data-act="select-idle">全选闲置</button>`;
+            <button class="d-textbtn d-accent-text" data-act="select-idle">${S.tab === 'chats' ? '全选可清理' : '全选闲置'}</button>`;
     } else {
         const label = TABS.find((t) => t[0] === S.tab)[1];
         const count = S.items.length;
         let sub = `${label} ${count}`;
+        if (S.tab === 'chats') {
+            const size = S.items.reduce((n, r) => n + (r.size || 0), 0);
+            const unknown = S.items.some(r => r.size == null);
+            sub += size ? ` · 约 ${fmtSize(size)}${unknown ? '（部分大小未知）' : ''}` : unknown ? ' · 大小未知' : ' · 0 B';
+        }
         if (S.scanning) sub += ` · 正在清点引用 ${S.scanDone}/${S.scanTotal}`;
         h.innerHTML = `
             <div class="d-titles">
@@ -916,7 +1119,7 @@ function onHeaderClick(e) {
     if (act === 'enter-select') { S.select = true; renderHeader(); renderList(); renderBar(); }
     if (act === 'cancel-select') { S.select = false; S.selected.clear(); renderHeader(); renderList(); renderBar(); }
     if (act === 'select-idle') {
-        for (const it of S.items) if (it.idle && !it.locked) S.selected.add(it.id);
+        for (const it of S.items) if ((it.idle || S.tab === 'chats') && !it.locked) S.selected.add(it.id);
         refreshSelection();
     }
 }
@@ -928,6 +1131,7 @@ function renderTabs() {
     t.onclick = (e) => {
         const id = e.target.closest('[data-tab]')?.dataset.tab;
         if (!id || id === S.tab) return;
+        if (id === 'chats') { showChats(); return; }
         S.tab = id;
         S.select = false;
         S.selected.clear();
@@ -941,19 +1145,29 @@ function renderToolbar() {
     const tb = $d('.d-toolbar');
     const chips = [];
     if (S.tab in S.onlyIdle) {
-        const label = S.tab === 'worlds' ? '只看未绑定' : '只看闲置';
+        const label = S.tab === 'worlds' ? '只看未绑定' : S.tab === 'chats' ? '只看 90 天前' : '只看闲置';
         chips.push(`<button class="d-chip${S.onlyIdle[S.tab] ? ' is-on' : ''}" data-chip="idle">${S.onlyIdle[S.tab] ? ICON.check : ''}${label}</button>`);
     }
-    if (S.tab === 'chars') chips.push(`<button class="d-chip${S.sortSize ? ' is-on' : ''}" data-chip="size">${S.sortSize ? ICON.check : ''}按大小</button>`);
+    if (['chars', 'chats'].includes(S.tab)) chips.push(`<button class="d-chip${S.sortSize ? ' is-on' : ''}" data-chip="size">${S.sortSize ? ICON.check : ''}按大小</button>`);
+    if (S.tab === 'chats') chips.push('<button class="d-chip" data-chip="refresh-chats">刷新记录</button>');
     tb.innerHTML = `
+        ${S.tab === 'chats' ? `<label class="d-chat-filter">角色卡<select aria-label="筛选角色卡"><option value="">全部角色</option>${C().characters.filter(c => c?.avatar).map(c => `<option value="${esc(c.avatar)}"${S.chatAvatar === c.avatar ? ' selected' : ''}>${esc(c.name || c.avatar)}</option>`).join('')}</select></label>` : ''}
         <label class="d-search">${ICON.search}<input type="search" placeholder="搜索" value="${esc(S.search)}"></label>
         ${chips.length ? `<div class="d-chips">${chips.join('')}</div>` : ''}`;
     const input = tb.querySelector('input');
+    const characterSelect = tb.querySelector('.d-chat-filter select');
+    if (characterSelect) characterSelect.onchange = () => {
+        S.chatAvatar = characterSelect.value; S.selected.clear();
+        renderList(); renderHeader(); void loadChatFilter();
+    };
     input.oninput = () => { S.search = input.value; renderList(); renderHeader(); };
     tb.onclick = (e) => {
         const c = e.target.closest('[data-chip]')?.dataset.chip;
         if (c === 'idle') S.onlyIdle[S.tab] = !S.onlyIdle[S.tab];
         if (c === 'size') S.sortSize = !S.sortSize;
+        if (c === 'refresh-chats') {
+            S.selected.clear(); void loadChatFilter(true);
+        }
         if (c) { renderToolbar(); renderList(); renderHeader(); }
     };
 }
@@ -966,12 +1180,14 @@ function renderList() {
     const list = $d('.d-list');
     if (!S.items.length) {
         list.className = 'd-list';
-        list.innerHTML = `<div class="d-empty">${S.search || S.onlyIdle[S.tab] ? '没有符合条件的' : '这里是空的'}</div>`;
+        list.innerHTML = (S.tab === 'chats' ? chatReadStatus() : '') + `<div class="d-empty">${S.search || S.onlyIdle[S.tab] ? '没有符合条件的' : '这里是空的'}</div>`;
+        renderBar();
         return;
     }
     const grid = GRID_TABS[S.tab];
     list.className = `d-list ${grid ? `d-grid ${grid}` : 'd-rows'}${S.select ? ' is-selecting' : ''}`;
-    list.innerHTML = S.items.map((it) => grid ? gridItem(it) : rowItem(it)).join('')
+    list.innerHTML = (S.tab === 'chats' ? chatReadStatus() : '') + S.items.map((it) => grid ? gridItem(it) : rowItem(it)).join('')
+        + (S.tab === 'chats' ? '<div class="d-hint">按最后消息时间从早到晚排列；大小为聊天文件磁盘占用，不是运行内存。当前窗口受保护。</div>' : '')
         + (S.tab === 'bgs' ? '<div class="d-hint">锁定在某个聊天里的背景检测不到，删前留意。</div>' : '')
         + (!S.select ? '<div class="d-hint">长按任意一项进入多选</div>' : '');
     refreshSelection();
@@ -990,7 +1206,7 @@ function gridItem(it) {
 }
 
 function rowItem(it) {
-    const icon = S.tab === 'worlds' ? ICON.book : ICON.brush;
+    const icon = ['worlds', 'chats'].includes(S.tab) ? ICON.book : ICON.brush;
     return `
         <button class="d-item d-row" data-id="${esc(it.id)}">
             <span class="d-row-icon">${icon}</span>
@@ -1020,6 +1236,12 @@ function renderBar() {
             return a + (Number(c?.data_size) || 0) + (Number(c?.chat_size) || 0);
         }, 0);
         if (sum) sizeText = `约 ${fmtSize(sum)}`;
+    }
+    if (S.tab === 'chats') {
+        const records = itemsFor('chats').filter(r => S.selected.has(r.id));
+        const sum = records.reduce((n, r) => n + (r.size || 0), 0);
+        const unknown = records.some(r => r.size == null);
+        sizeText = sum ? `约 ${fmtSize(sum)}${unknown ? ' · 部分大小未知' : ''}` : unknown ? '大小未知' : '0 B';
     }
     bar.innerHTML = `
         <div class="d-bar-info"><div class="d-bar-count">已选 ${S.selected.size} 项</div>${sizeText ? `<div class="d-bar-size">${sizeText}</div>` : ''}</div>
@@ -1131,6 +1353,11 @@ function detailLines(it, tab = S.tab) {
         lines.push(['条目', S.worldCounts.has(it.id) ? `${S.worldCounts.get(it.id)} 条` : '统计中']);
         lines.push(['被谁使用', it.refs?.length ? it.refs.join('\n') : '没有']);
     }
+    if (tab === 'chats') {
+        lines.push(['所属角色', it.character], ['聊天文件', it.file], ['最后消息时间', chatTimeText(it.time)], ['文件占用', chatSizeText(it)]);
+        if (it.count != null) lines.push(['消息条数', String(it.count)]);
+        lines.push(['结绳记忆', '聊天内的注入记忆随文件删除；世界书中的总结保留']);
+    }
     if (tab === 'personas') {
         const pu = powerUser();
         const descriptor = pu.persona_descriptions?.[it.id] || {};
@@ -1229,11 +1456,13 @@ function openDetail(it) {
         </div>
         <div class="d-detail-head">${thumb}<div><div class="d-sheet-title">${esc(it.name)}</div><div class="d-sub">${esc(it.meta)}</div></div></div>
         <div class="d-card">${detailLines(it, tab).map(([k, v]) => `<div class="d-kv"><span>${esc(k)}</span><span class="d-kv-v"${tab === 'worlds' && k === '条目' ? ' data-world-count' : ''}>${esc(v)}</span></div>`).join('')}</div>
+        ${tab === 'chars' ? '<button class="d-btn d-btn-ghost d-chat-entry" data-act="character-chats">清理这张卡的聊天记录</button>' : ''}
         ${tab === 'personas' ? personaPreview(it.id) : tab === 'worlds' ? '<div class="d-detail-preview"></div>' : ''}
         ${it.locked ? `<div class="d-note">${esc(it.locked)}</div>` : ''}`);
     sheet.onclick = (e) => {
         const act = e.target.closest('[data-act]')?.dataset.act;
         if (act === 'close') hideSheet();
+        if (act === 'character-chats' && tab === 'chars') showChats(it.id);
         if (act === 'delete' && !it.locked) openConfirm([it.id]);
     };
     if (tab === 'worlds') loadWorldPreview(it.id, sheet.querySelector('.d-detail-preview'), sheet);
@@ -1254,7 +1483,7 @@ async function openConfirm(ids) {
     }
     const backupOn = localStorage.getItem(LS_BACKUP) !== 'off';
     const parts = plan.size > ZIP_PART_LIMIT ? Math.ceil(plan.size / ZIP_PART_LIMIT) : 1;
-    const sizeText = plan.size ? `约 ${fmtSize(plan.size)}` : '文件很小';
+    const sizeText = plan.size ? `约 ${fmtSize(plan.size)}${plan.sizeUnknown ? '（部分大小未知）' : ''}` : plan.sizeUnknown ? '大小未知' : '文件很小';
     const sheet = showSheet(`
         <div class="d-sheet-title">${esc(plan.title)}</div>
         <div class="d-card">
@@ -1311,6 +1540,7 @@ async function execute(plan, withBackup) {
         S.busy = false;
         const where = phase === 'backup' ? '备份没完成，所以什么都没删。' : '删到一半停下了，关掉后列表会重新读取，看看还剩什么。';
         await loadData().catch(() => {});
+        if (S.tab === 'chats') await loadChatFilter(true);
         showSheet(`<div class="d-sheet-title">出错了</div><div class="d-note">${esc(e.message)}</div><div class="d-note">${where}</div><div class="d-actions"><button class="d-btn d-btn-ghost" data-act="done">关闭</button></div>`)
             .onclick = (ev) => { if (ev.target.closest('[data-act]')) finish(); };
         return;
@@ -1378,3 +1608,4 @@ jQuery(async () => {
         }
     });
 });
+
