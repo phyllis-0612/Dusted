@@ -15,7 +15,7 @@ async function setup(t) {
         'b.png': [{ file_name: 'old.jsonl', file_size: '1 MB', last_mes: '2021-01-02T03:04:00Z' }],
     };
     const calls = [];
-    const h = { w, ctx, chars, files, calls, failRead: false, badBackup: false };
+    const h = { w, ctx, chars, files, calls, failRead: false, badBackup: false, themes: [], savedPowerUser: {} };
     w.jQuery = () => {};
     w.matchMedia = () => ({ matches: false });
     w.TextEncoder = TextEncoder; w.Blob = Blob;
@@ -24,18 +24,21 @@ async function setup(t) {
     w.fetch = async (url, options = {}) => {
         const body = JSON.parse(options.body || '{}'); calls.push({ url, body });
         let value;
-        if (url === '/api/settings/get') value = { settings: '{}', world_names: [] };
+        if (url === '/api/settings/get') value = { settings: JSON.stringify({ power_user: h.savedPowerUser }), world_names: [], themes: h.themes };
         else if (['/api/avatars/get', '/api/backgrounds/all'].includes(url)) value = [];
         else if (url === '/api/characters/chats') value = h.failRead ? { error: true } : files[body.avatar_url];
         else if (url === '/api/chats/export') value = h.badBackup ? {} : { result: '{"chat_metadata":{"autoSummaryAdv_v1":{"segments":[]}}}\n' };
-        else if (url === '/api/chats/delete') {
+        else if (url === '/api/themes/delete') {
+            h.themes = h.themes.filter(t => t.name !== body.name);
+            return new Response('ok');
+        } else if (url === '/api/chats/delete') {
             if (h.throwForAvatar === body.avatar_url) throw Error('network interrupted');
             files[body.avatar_url] = files[body.avatar_url].filter(r => r.file_name !== body.chatfile);
             return new Response('ok');
         } else throw Error('Unexpected endpoint: ' + url);
         return new Response(JSON.stringify(value));
     };
-    w.eval(fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8') + '\nwindow.plugin={S,openPanel,showChats,renderAll,finish};');
+    w.eval(fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8') + '\nwindow.plugin={S,internals,openPanel,closePanel,openThemeRecovery,showChats,renderAll,finish};');
     await w.plugin.openPanel();
     h.$ = sel => w.document.querySelector(sel);
     h.click = sel => { const el = h.$(sel); assert.ok(el, sel); el.click(); };
@@ -125,3 +128,77 @@ test('批量删除中途断网后重新读取目录，关闭错误页显示实�
     click('.d-sheet [data-act="done"]');
     assert.equal(w.document.querySelectorAll('.d-item').length, 2);
 });
+
+for (const scenario of ['Dark Lite', '无可用默认主题', '保存失败']) {
+    test(`当前主题应急清理：${scenario}`, async t => {
+        const h = await setup(t), { w, $, click, wait } = h;
+        w.plugin.closePanel();
+        const css = '#tavern-menu { display: none !important; }';
+        Object.assign(h.ctx.powerUserSettings, { theme: '问题主题', custom_css: css, waifuMode: true });
+        h.savedPowerUser = { ...h.ctx.powerUserSettings };
+        h.themes = [{ name: '问题主题', custom_css: css }];
+        if (scenario === 'Dark Lite') h.themes.push({ name: 'Dark Lite', custom_css: '' });
+        w.document.body.classList.add('waifuMode');
+        w.document.body.insertAdjacentHTML('beforeend', '<div id="tavern-menu">酒馆菜单</div><select id="themes"><option>问题主题</option><option>Dark Lite</option></select>');
+        w.document.head.insertAdjacentHTML('beforeend', `<style id="custom-style">${css}</style>`);
+        // Stand in for the native #themes change handler.
+        w.$ = select => ({
+            val(value) { select.value = value; return this; },
+            trigger() { h.ctx.powerUserSettings.theme = select.value; },
+        });
+        w.plugin.internals.script = { saveSettings: async () => {
+            h.calls.push({ url: 'saveSettings' });
+            if (scenario !== '保存失败') h.savedPowerUser = { ...h.ctx.powerUserSettings };
+        } };
+        async function openRecovery() {
+            w.history.replaceState(null, '', '?user=demo#dusted-themes');
+            await w.plugin.openThemeRecovery();
+            assert.equal(w.location.search, '?user=demo');
+            assert.equal(w.location.hash, '');
+            assert.equal(w.plugin.S.tab, 'themes');
+            assert.equal($('#custom-style').sheet.disabled, true);
+        }
+        await openRecovery();
+        w.plugin.closePanel();
+        assert.equal($('#custom-style').sheet.disabled, false);
+        assert.equal($('#custom-style').textContent, css);
+        assert.equal(h.calls.some(c => c.url === 'saveSettings'), false);
+
+        await openRecovery();
+        click('.d-item');
+        assert.equal($('.d-sheet [data-act="delete"]').disabled, false);
+        click('.d-sheet [data-act="delete"]');
+        await wait(() => !!$('.d-sheet [data-act="go"]'));
+        assert.match($('.d-sheet').textContent, /确认保存成功后才删除主题/);
+        click('.d-sheet [data-act="go"]');
+        await wait(() => !!$('.d-sheet [data-act="done"]'));
+        const deletes = h.calls.filter(c => c.url === '/api/themes/delete');
+        if (scenario === '保存失败') {
+            assert.match($('.d-sheet').textContent, /没有确认安全外观已保存/);
+            assert.equal(deletes.length, 0);
+            assert.equal(h.savedPowerUser.theme, '问题主题');
+            assert.equal(h.themes[0].name, '问题主题');
+            // The local appearance has changed, but retrying must not bypass the persisted-theme guard.
+            click('.d-sheet [data-act="done"]');
+            click('.d-item');
+            click('.d-sheet [data-act="delete"]');
+            await wait(() => !!$('.d-sheet [data-act="go"]'));
+            click('.d-sheet [data-act="go"]');
+            await wait(() => !!$('.d-sheet [data-act="done"]'));
+            assert.match($('.d-sheet').textContent, /保存的设置仍在使用选中的主题/);
+            assert.equal(h.calls.filter(c => c.url === '/api/themes/delete').length, 0);
+        } else {
+            assert.match($('.d-sheet').textContent, /已经删干净了/);
+            assert.deepEqual(deletes.map(c => c.body), [{ name: '问题主题' }]);
+            const saveIndex = h.calls.findIndex(c => c.url === 'saveSettings');
+            assert.deepEqual(h.calls.slice(saveIndex, saveIndex + 3).map(c => c.url),
+                ['saveSettings', '/api/settings/get', '/api/themes/delete']);
+            assert.deepEqual(h.savedPowerUser, { theme: scenario === 'Dark Lite' ? 'Dark Lite' : '', custom_css: '', waifuMode: false });
+            assert.deepEqual(h.themes.map(t => t.name), scenario === 'Dark Lite' ? ['Dark Lite'] : []);
+            assert.equal(w.document.body.classList.contains('waifuMode'), false);
+            click('.d-sheet [data-act="done"]');
+            w.plugin.closePanel();
+            assert.equal($('#custom-style').textContent, '');
+        }
+    });
+}

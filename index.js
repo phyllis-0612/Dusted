@@ -8,6 +8,7 @@ const WORLD_PREVIEW_PAGE = 3;
 const PREVIEW_TEXT_LIMIT = 80;
 const LS_MODE = 'dusted-mode';
 const LS_BACKUP = 'dusted-backup';
+const THEME_RECOVERY_HASH = '#dusted-themes';
 
 const C = () => SillyTavern.getContext();
 const internals = {};
@@ -486,9 +487,9 @@ function itemsFor(tab) {
         case 'themes': {
             return S.themes.map((t) => ({
                 id: t.name, name: t.name,
-                meta: t.name === pu.theme ? '当前主题' : '美化主题',
+                meta: t.name === pu.theme ? '当前主题 · 删除前会切换' : '美化主题',
                 idle: t.name !== pu.theme, badge: t.name === pu.theme ? '正在使用' : '',
-                locked: t.name === pu.theme ? '正在使用中，先换一个主题再删' : '',
+                locked: '',
             }));
         }
         case 'presets': {
@@ -917,19 +918,77 @@ async function planBgs(ids) {
     };
 }
 
+async function readSavedPowerUser() {
+    const data = await getJSON('/api/settings/get');
+    return JSON.parse(data.settings)?.power_user;
+}
+
+async function leaveCurrentTheme(ids, step) {
+    const pu = C().powerUserSettings;
+    const save = internals.script?.saveSettings;
+    if (!pu || typeof save !== 'function') throw new Error('酒馆的主题设置未就绪，无法安全切换。请刷新后重试。');
+
+    step('正在切换到安全外观并保存设置…');
+    const select = document.getElementById('themes');
+    const canUseDefault = !ids.includes('Dark Lite')
+        && S.themes.some(t => t.name === 'Dark Lite' && !String(t.custom_css ?? '').trim() && !t.waifuMode)
+        && select && [...select.options].some(option => option.value === 'Dark Lite');
+    // Use the normal theme switch even if the settings panel is hidden by CSS.
+    if (canUseDefault) $(select).val('Dark Lite').trigger('change');
+    const fallback = canUseDefault && pu.theme === 'Dark Lite' ? 'Dark Lite' : '';
+    pu.theme = fallback;
+    pu.custom_css = '';
+    pu.waifuMode = false;
+    if (select) select.value = fallback;
+    const editor = document.getElementById('customCSS');
+    if (editor) editor.value = '';
+    const style = document.getElementById('custom-style');
+    if (style) style.textContent = '';
+    const waifu = document.getElementById('waifuMode');
+    if (waifu) waifu.checked = false;
+    document.body.classList.remove('waifuMode');
+
+    await save();
+    // SillyTavern can defer the save or report a failure internally without rejecting.
+    const saved = await readSavedPowerUser();
+    if (!saved || saved.theme !== fallback || saved.custom_css !== '' || saved.waifuMode !== false
+        || pu.theme !== fallback || pu.custom_css !== '' || pu.waifuMode !== false) {
+        throw new Error('没有确认安全外观已保存，未发送删除请求。请刷新后重试。');
+    }
+}
+
 async function planThemes(ids) {
+    const confirmedActive = ids.includes(powerUser().theme) ? powerUser().theme : null;
     return {
         title: `删除${nameList(ids, '个主题')}？`,
-        gone: ids.map((n) => ({ label: `主题「${n}」`, meta: '' })),
+        gone: ids.map((n) => ({ label: `主题「${n}」`, meta: n === confirmedActive ? '当前主题' : '' })),
         kept: [], size: 0,
+        note: confirmedActive ? '会先停用当前美化和自定义 CSS，切到 Dark Lite（可用时）或无自定义 CSS 的外观。确认保存成功后才删除主题。' : '',
         backup: async (bk) => {
             for (const n of ids) {
                 const t = S.themes.find((x) => x.name === n);
                 if (t) bk.add(`主题/${safeName(n)}.json`, JSON.stringify(t, null, 4));
+                const pu = powerUser();
+                if (t && n === confirmedActive && pu.theme === n && (pu.custom_css ?? '') !== (t.custom_css ?? '')) {
+                    const name = `${n}（删除前的当前外观）`;
+                    bk.add(`当前外观/${safeName(name)}.json`, JSON.stringify({ ...t, name, custom_css: pu.custom_css, waifuMode: pu.waifuMode }, null, 4));
+                }
             }
         },
         run: async (step) => {
-            for (const n of ids) { step(`删除「${n}」`); await post('/api/themes/delete', { name: n }); }
+            const active = powerUser().theme;
+            if (ids.includes(active)) {
+                if (active !== confirmedActive) throw new Error('当前主题已变更，请重新确认要删除的主题。');
+                await leaveCurrentTheme(ids, step);
+            } else if (ids.includes((await readSavedPowerUser())?.theme)) {
+                // A failed save or a second tab can leave the server on a theme that looks inactive here.
+                throw new Error('酒馆保存的设置仍在使用选中的主题。请刷新页面后重新确认。');
+            }
+            for (const n of ids) {
+                if (powerUser().theme === n) throw new Error('当前主题已变更，请重新确认要删除的主题。');
+                step(`删除「${n}」`);
+                await post('/api/themes/delete', { name: n });
+            }
         },
         verify: async () => {
             await loadData();
@@ -964,6 +1023,7 @@ async function planPresets(ids) {
 /* ---------------- 界面 ---------------- */
 
 let root = null;
+let pausedThemeSheet = null;
 const $d = (sel) => root.querySelector(sel);
 
 const ICON = {
@@ -1058,11 +1118,39 @@ async function openPanel() {
     if (S.tab === 'chats') showChats();
 }
 
+async function openThemeRecovery() {
+    if (location.hash !== THEME_RECOVERY_HASH || S.busy) return;
+    const url = new URL(location.href);
+    url.hash = '';
+    history.replaceState(history.state, '', url);
+    // Pause only the stock custom CSS sheet while the recovery panel is open.
+    // Closing without deleting must leave the user's theme and saved settings intact.
+    const sheet = document.getElementById('custom-style')?.sheet;
+    if (!pausedThemeSheet && sheet && !sheet.disabled) {
+        sheet.disabled = true;
+        pausedThemeSheet = sheet;
+    }
+    S.tab = 'themes';
+    S.search = '';
+    S.select = false;
+    S.selected.clear();
+    if (root) {
+        hideSheet();
+        renderAll();
+    } else {
+        await openPanel();
+    }
+}
+
 function closePanel() {
     if (S.busy) return;
     S.chatEpoch++;
     root?.remove();
     root = null;
+    if (pausedThemeSheet) {
+        pausedThemeSheet.disabled = false;
+        pausedThemeSheet = null;
+    }
     S.select = false;
     S.selected.clear();
 }
@@ -1538,7 +1626,7 @@ async function execute(plan, withBackup) {
         fails = await plan.verify();
     } catch (e) {
         S.busy = false;
-        const where = phase === 'backup' ? '备份没完成，所以什么都没删。' : '删到一半停下了，关掉后列表会重新读取，看看还剩什么。';
+        const where = phase === 'backup' ? '备份没完成，所以什么都没删。' : '操作已中止，已尝试重新读取列表。';
         await loadData().catch(() => {});
         if (S.tab === 'chats') await loadChatFilter(true);
         showSheet(`<div class="d-sheet-title">出错了</div><div class="d-note">${esc(e.message)}</div><div class="d-note">${where}</div><div class="d-actions"><button class="d-btn d-btn-ghost" data-act="done">关闭</button></div>`)
@@ -1607,5 +1695,7 @@ jQuery(async () => {
             else closePanel();
         }
     });
+    window.addEventListener('hashchange', () => void openThemeRecovery());
+    void openThemeRecovery();
 });
 
