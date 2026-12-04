@@ -24,8 +24,33 @@ async function setup(t) {
     w.fetch = async (url, options = {}) => {
         const body = JSON.parse(options.body || '{}'); calls.push({ url, body });
         let value;
-        if (url === '/api/settings/get') value = { settings: JSON.stringify({ power_user: h.savedPowerUser }), world_names: [], themes: h.themes };
+        if (url === '/api/settings/get') value = {
+            settings: JSON.stringify({ power_user: h.savedPowerUser, extension_settings: h.savedExtensions, oai_settings: h.savedPresetSettings }),
+            world_names: [], themes: h.themes,
+            openai_setting_names: Object.keys(h.presets || {}),
+            openai_settings: Object.values(h.presets || {}).map(p => JSON.stringify(p)),
+        };
         else if (['/api/avatars/get', '/api/backgrounds/all'].includes(url)) value = [];
+        else if (url === '/api/characters/get') {
+            const card = h.fullCards?.get(body.avatar_url);
+            return card ? new Response(JSON.stringify(card)) : new Response('missing', { status: 404 });
+        } else if (url === '/api/characters/merge-attributes') {
+            const card = h.fullCards?.get(body.avatar);
+            assert.ok(card);
+            Object.assign(card.data.extensions, body.data.extensions);
+            card.json_data = JSON.stringify({ data: card.data });
+            return new Response('ok');
+        } else if (url === '/api/characters/delete') {
+            if (h.failCardDelete) return new Response('failed', { status: 500 });
+            chars.splice(chars.findIndex(c => c.avatar === body.avatar_url), 1);
+            h.fullCards?.delete(body.avatar_url);
+            return new Response('ok');
+        } else if (url === '/api/characters/all') value = chars;
+        else if (url === '/api/presets/save') {
+            assert.ok(h.presets[body.name]);
+            h.presets[body.name] = body.preset;
+            value = { name: body.name };
+        }
         else if (url === '/api/characters/chats') value = h.failRead ? { error: true } : files[body.avatar_url];
         else if (url === '/api/chats/export') value = h.badBackup ? {} : { result: '{"chat_metadata":{"autoSummaryAdv_v1":{"segments":[]}}}\n' };
         else if (url === '/api/themes/delete') {
@@ -38,7 +63,7 @@ async function setup(t) {
         } else throw Error('Unexpected endpoint: ' + url);
         return new Response(JSON.stringify(value));
     };
-    w.eval(fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8') + '\nwindow.plugin={S,internals,openPanel,closePanel,openThemeRecovery,showChats,renderAll,finish};');
+    w.eval(fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8') + '\nwindow.plugin={S,internals,openPanel,closePanel,openThemeRecovery,showChats,renderAll,finish,planRegex,regexItems};');
     await w.plugin.openPanel();
     h.$ = sel => w.document.querySelector(sel);
     h.click = sel => { const el = h.$(sel); assert.ok(el, sel); el.click(); };
@@ -202,3 +227,146 @@ for (const scenario of ['Dark Lite', '无可用默认主题', '保存失败']) {
         }
     });
 }
+
+async function regexFixture(t) {
+    const h = await setup(t);
+    const { w, ctx, chars } = h;
+    const rule = (replaceString, disabled = false) => ({
+        id: 'same-id', scriptName: '同名规则', findRegex: '<img src=x onerror=alert(1)>', replaceString, disabled,
+    });
+    h.global = rule('全局规则', true);
+    h.localA = rule('角色 A');
+    h.localB = rule('角色 B');
+    h.preset = rule('预设规则');
+    h.otherRule = { id: 'keep', scriptName: '保留', findRegex: 'x', replaceString: 'y' };
+    const scripts = [{ type: 'folder', scripts: [{ type: 'script' }, { type: 'script' }] }];
+    chars[0].data.extensions = { regex_scripts: [h.localA], tavern_helper: { scripts } };
+    // Simulate shallow listing of an inactive card, with an older embedded Helper folder.
+    chars[1].shallow = true;
+    h.fullCards = new Map([
+        ['a.png', structuredClone(chars[0])],
+        ['b.png', { ...structuredClone(chars[1]), shallow: false, data: { extensions: {
+            regex_scripts: [h.localB], TavernHelper_scripts: [{ type: 'folder', value: [{ id: '1' }, { id: '2' }] }], keep: true,
+        } } }],
+    ]);
+    h.presets = { Test: { temperature: 0.7, extensions: { regex_scripts: [h.preset, h.otherRule], keep: 'yes' } } };
+    const cache = structuredClone(h.presets.Test);
+    const presetSettings = { extensions: { regex_scripts: [h.preset, h.otherRule, { id: 'extra', scriptName: '当前额外调整' }] } };
+    ctx.getPresetManager = id => id === 'openai' ? {
+        getSelectedPresetName: () => 'Test', getPresetList: () => ({ settings: presetSettings }),
+        getCompletionPresetByName: () => cache,
+    } : null;
+    Object.assign(ctx.extensionSettings, {
+        regex: [h.global, h.otherRule], character_allowed_regex: ['a.png', 'b.png'],
+        tavern_helper: { script: { enabled: { characters: ['a.png', 'b.png'] }, popuped: { characters: ['b.png', 'a.png'] },
+            scripts: [{ id: 'global-script' }] } },
+        TavernHelper: { script: { characters_with_scripts: ['a', 'b'] } },
+    });
+    h.cache = cache;
+    h.save = () => {
+        h.savedExtensions = structuredClone(ctx.extensionSettings);
+        h.savedPresetSettings = structuredClone(presetSettings);
+    };
+    h.save();
+    ctx.saveSettingsDebounced = () => h.save();
+    w.plugin.internals.script = { saveSettings: async () => { if (!h.failSettings) h.save(); } };
+    await h.wait(() => !w.plugin.S.scanning);
+    h.click('[data-tab="regex"]');
+    h.click('[data-chip="refresh-regex"]');
+    await h.wait(() => !w.plugin.S.regexRefreshing);
+    h.confirmDelete = async () => {
+        h.click('.d-sheet [data-act="delete"]');
+        await h.wait(() => !!h.$('.d-sheet [data-act="go"]'));
+    };
+    h.runDelete = async () => {
+        h.click('.d-sheet [data-act="go"]');
+        await h.wait(() => !!h.$('.d-sheet [data-act="done"]'));
+    };
+    return h;
+}
+
+test('正则分类、纯文本预览与跨范围多选只删除所选规则', async t => {
+    const h = await regexFixture(t), { w, $, click, wait, ctx } = h;
+    const scope = $('[aria-label="正则分类"]');
+    const count = () => w.document.querySelectorAll('.d-item').length;
+    assert.equal(count(), 6);
+    for (const [value, expected] of [['global', 2], ['character', 2], ['preset', 2], ['', 6]]) {
+        scope.value = value; scope.dispatchEvent(new w.Event('change'));
+        assert.equal(count(), expected);
+    }
+    click('.d-item');
+    assert.match($('.d-sheet').textContent, /<img src=x onerror=alert\(1\)>/);
+    assert.equal($('.d-sheet img'), null);
+    click('.d-sheet [data-act="close"]');
+
+    const selected = w.plugin.regexItems().filter(r => [h.global.replaceString, h.localB.replaceString, h.preset.replaceString].includes(r.rule.replaceString));
+    const plan = await w.plugin.planRegex(selected.map(r => r.id));
+    const saved = [];
+    await plan.backup({ add: (name, data) => saved.push([name, JSON.parse(data)]) });
+    assert.deepEqual(saved.map(x => x[1].replaceString), ['全局规则', '角色 B', '预设规则']);
+    click('[data-act="enter-select"]');
+    for (const record of selected) [...w.document.querySelectorAll('.d-item')].find(el => el.dataset.id === record.id).click();
+    click('.d-bar [data-act="delete"]');
+    await wait(() => !!$('.d-sheet [data-act="go"]'));
+    await h.runDelete();
+    assert.match($('.d-sheet').textContent, /已经删干净了/);
+    assert.deepEqual(ctx.extensionSettings.regex, [h.otherRule]);
+    assert.deepEqual(h.fullCards.get('a.png').data.extensions.regex_scripts, [h.localA]);
+    assert.deepEqual(h.fullCards.get('b.png').data.extensions.regex_scripts, []);
+    assert.equal(h.fullCards.get('b.png').data.extensions.keep, true);
+    assert.equal(h.fullCards.get('b.png').data.extensions.TavernHelper_scripts.length, 1);
+    assert.deepEqual(h.presets.Test, { temperature: 0.7, extensions: { regex_scripts: [h.otherRule], keep: 'yes' } });
+    assert.deepEqual(structuredClone(h.cache.extensions.regex_scripts), [h.otherRule]);
+    assert.equal(h.savedPresetSettings.extensions.regex_scripts.length, 2);
+    assert.deepEqual(h.savedPresetSettings.extensions.regex_scripts.map(r => r.id), ['keep', 'extra']);
+    assert.equal(h.calls.some(c => ['/api/characters/delete', '/api/presets/delete'].includes(c.url)), false);
+});
+
+test('选中后卡内正则变化时拒绝覆盖；全局设置保存失败时还原', async t => {
+    const h = await regexFixture(t), { w, $, ctx } = h;
+    const rows = w.plugin.regexItems();
+    const local = await w.plugin.planRegex([rows.find(r => r.owner === 'b.png').id]);
+    h.fullCards.get('b.png').data.extensions.regex_scripts[0].replaceString = '新编辑';
+    await assert.rejects(local.run(() => {}), /已变更/);
+    assert.equal(h.calls.some(c => c.url === '/api/characters/merge-attributes'), false);
+
+    h.failSettings = true;
+    h.click('.d-item');
+    await h.confirmDelete();
+    await h.runDelete();
+    assert.match($('.d-sheet').textContent, /未能确认全局正则已保存/);
+    assert.deepEqual(ctx.extensionSettings.regex, [h.global, h.otherRule]);
+});
+
+test('删卡确认列出内置资源，删除成功才清对应授权，共享资源和其他卡保留', async t => {
+    const h = await regexFixture(t), { $, click, ctx } = h;
+    click('[data-tab="chars"]');
+    const row = [...h.w.document.querySelectorAll('.d-item')].find(el => el.dataset.id === 'b.png');
+    row.click();
+    assert.match($('.d-sheet').textContent, /卡内酒馆助手脚本2 个/);
+    await h.confirmDelete();
+    assert.match($('.d-sheet').textContent, /卡内局部正则1 条/);
+    assert.match($('.d-sheet').textContent, /卡内酒馆助手脚本2 个/);
+    h.failCardDelete = true;
+    await h.runDelete();
+    assert.match($('.d-sheet').textContent, /有 1 项没删掉/);
+    assert.equal(h.fullCards.has('b.png'), true);
+    assert.deepEqual(h.savedExtensions.character_allowed_regex, ['a.png', 'b.png']);
+    assert.deepEqual(h.savedExtensions.tavern_helper.script.enabled.characters, ['a.png', 'b.png']);
+    click('.d-sheet [data-act="done"]');
+    h.failCardDelete = false;
+    [...h.w.document.querySelectorAll('.d-item')].find(el => el.dataset.id === 'b.png').click();
+    await h.confirmDelete();
+    await h.runDelete();
+    assert.match($('.d-sheet').textContent, /已经删干净了/);
+    assert.equal(h.fullCards.has('b.png'), false);
+    assert.equal(ctx.characters[0].data.extensions.tavern_helper.scripts.length, 1);
+    const es = h.savedExtensions;
+    assert.deepEqual(es.character_allowed_regex, ['a.png']);
+    assert.deepEqual(es.tavern_helper.script.enabled.characters, ['a.png']);
+    assert.deepEqual(es.tavern_helper.script.popuped.characters, ['a.png']);
+    assert.deepEqual(es.TavernHelper.script.characters_with_scripts, ['a']);
+    assert.deepEqual(es.tavern_helper.script.scripts, [{ id: 'global-script' }]);
+    assert.deepEqual(es.regex, [h.global, h.otherRule]);
+    assert.equal(h.presets.Test.extensions.regex_scripts.length, 2);
+});

@@ -23,6 +23,7 @@ async function loadInternals() {
     internals.script = await tryImport('../../../../script.js');
     internals.wi = await tryImport('../../../world-info.js');
     internals.personas = await tryImport('../../../personas.js');
+    internals.presets = await tryImport('../../../preset-manager.js');
 }
 
 function post(url, body) {
@@ -149,6 +150,7 @@ const TABS = [
     ['personas', '人设'],
     ['bgs', '背景'],
     ['themes', '主题'],
+    ['regex', '正则'],
     ['presets', '预设'],
 ];
 
@@ -170,7 +172,12 @@ const S = {
     bgFiles: [],
     themes: [],
     presets: [],
+    regexPresets: [],
+    regexScope: '',
+    regexRefreshing: false,
+    regexRefreshError: '',
     full: new Map(),
+    scanErrors: new Set(),
     worldCounts: new Map(),
     worldLoads: new Map(),
     scanning: false,
@@ -186,6 +193,7 @@ async function loadData() {
     S.worldNames = Array.isArray(res.world_names) ? res.world_names : [];
     S.themes = Array.isArray(res.themes) ? res.themes.filter((t) => t?.name) : [];
     S.presets = collectPresets(res);
+    S.regexPresets = collectRegexPresets(res);
 
     const [avatars, bgs] = await Promise.all([
         getJSON('/api/avatars/get').catch(() => []),
@@ -219,7 +227,38 @@ function collectPresets(res) {
     return out;
 }
 
-async function scanCharacters() {
+const regexList = (value) => Array.isArray(value) ? value : [];
+const REGEX_SCOPES = { global: '全局', character: '角色卡局部', preset: '预设内置' };
+
+function collectRegexPresets(res) {
+    const extra = [
+        ['novel', 'NovelAI', res.novelai_setting_names, res.novelai_settings],
+        ['kobold', 'KoboldAI', res.koboldai_setting_names, res.koboldai_settings],
+    ].flatMap(([apiId, label, names, data]) =>
+        regexList(names).map((name, i) => ({ apiId, label, name, data: data?.[i] })));
+    return [...collectPresets(res), ...extra].flatMap((p) => {
+        try {
+            const data = typeof p.data === 'string' ? JSON.parse(p.data) : p.data;
+            return typeof p.name === 'string' && data && typeof data === 'object'
+                ? [{ ...p, data, rules: regexList(data.extensions?.regex_scripts) }] : [];
+        } catch { return []; }
+    });
+}
+
+function cardResources(card) {
+    const ext = card?.data?.extensions || {};
+    const tree = ext.tavern_helper;
+    const helper = Array.isArray(tree) ? Object.fromEntries(tree.filter(e => Array.isArray(e) && e.length >= 2)) : tree;
+    const count = (scripts) => regexList(scripts).reduce((n, entry) =>
+        n + (entry?.type === 'folder' ? count(entry.scripts ?? entry.value) : entry && typeof entry === 'object' ? 1 : 0), 0);
+    return {
+        world: ext.world || '',
+        rules: regexList(ext.regex_scripts),
+        helperScripts: count(helper?.scripts ?? ext.TavernHelper_scripts),
+    };
+}
+
+async function scanCharacters(forceRead = false) {
     if (S.scanning) return;
     const chars = C().characters.filter((c) => c?.avatar && !S.full.has(c.avatar));
     if (!chars.length) return;
@@ -229,20 +268,51 @@ async function scanCharacters() {
     renderHeader();
     await pool(chars, 4, async (c) => {
         let full = c;
-        if (c.shallow || !c.data?.extensions) {
-            try { full = await getJSON('/api/characters/get', { avatar_url: c.avatar }); } catch { full = c; }
+        try {
+            if (forceRead || c.shallow || !c.data?.extensions) full = await fetchFullCharacter(c.avatar);
+            S.full.set(c.avatar, cardResources(full));
+            S.scanErrors.delete(c.avatar);
+        } catch {
+            S.scanErrors.add(c.avatar);
         }
-        const ext = full?.data?.extensions || {};
-        S.full.set(c.avatar, {
-            world: ext.world || '',
-            regex: Array.isArray(ext.regex_scripts) ? ext.regex_scripts.length : 0,
-        });
         S.scanDone++;
         if (S.scanDone % 6 === 0) renderHeader();
     });
     S.scanning = false;
-    renderHeader();
     renderList();
+    if (root && S.tab === 'regex') renderToolbar();
+    renderHeader();
+}
+
+async function fetchFullCharacter(avatar) {
+    const full = await getJSON('/api/characters/get', { avatar_url: avatar });
+    if (full?.avatar !== avatar || !full.data) throw new Error(`无法读取完整角色卡「${avatar}」`);
+    return full;
+}
+
+function regexItems() {
+    const rows = [];
+    const add = (scope, owner, rules, ownerLabel = '', apiId = '') => {
+        rules.forEach((rule, index) => {
+            if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return;
+            const signature = JSON.stringify(rule);
+            rows.push({
+                id: JSON.stringify([scope, apiId, owner, index, rule.id, crc32(new TextEncoder().encode(signature)), signature.length]),
+                scope, apiId, owner, ownerLabel, index, rule,
+                name: String(rule.scriptName || rule.name || `未命名正则 ${index + 1}`),
+                meta: [REGEX_SCOPES[scope], ownerLabel].filter(Boolean).join(' · '),
+                badge: rule.disabled ? '已停用' : '', locked: '',
+            });
+        });
+    };
+    add('global', '', regexList(C().extensionSettings?.regex ?? S.settings?.extension_settings?.regex));
+    for (const c of C().characters || []) {
+        if (!c?.avatar) continue;
+        const resources = S.full.get(c.avatar) || (!c.shallow && c.data?.extensions ? cardResources(c) : null);
+        if (resources) add('character', c.avatar, resources.rules, `${c.name || c.avatar}（${c.avatar}）`);
+    }
+    for (const p of S.regexPresets) add('preset', p.name, p.rules, `${p.name} · ${p.label}`, p.apiId);
+    return rows;
 }
 
 async function scanWorldCounts() {
@@ -492,6 +562,9 @@ function itemsFor(tab) {
                 locked: '',
             }));
         }
+        case 'regex': {
+            return regexItems().filter(r => !S.regexScope || r.scope === S.regexScope);
+        }
         case 'presets': {
             return S.presets.map((p) => {
                 const cur = presetCurrent(p.apiId) === p.name;
@@ -617,6 +690,7 @@ async function planFor(tab, ids) {
         case 'personas': return planPersonas(ids);
         case 'bgs': return planBgs(ids);
         case 'themes': return planThemes(ids);
+        case 'regex': return planRegex(ids);
         case 'presets': return planPresets(ids);
     }
 }
@@ -624,6 +698,172 @@ async function planFor(tab, ids) {
 function nameList(names, unit) {
     if (names.length === 1) return `「${names[0]}」`;
     return ` ${names.length} ${unit}`;
+}
+
+const sameRules = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const regexChanged = () => new Error('正则或所属资源已变更，请刷新正则列表后重新选择。');
+const settingsSave = () => {
+    const save = internals.script?.saveSettings;
+    if (typeof save !== 'function') throw new Error('酒馆设置未就绪，无法安全保存。请刷新后重试。');
+    return save;
+};
+
+function updateCardRules(card, rules) {
+    S.full.set(card.avatar, cardResources(card));
+    const ctx = C();
+    const index = ctx.characters.findIndex(c => c?.avatar === card.avatar);
+    const live = ctx.characters[index];
+    if (!live) return;
+    if (live.data?.extensions) live.data.extensions.regex_scripts = rules;
+    const active = Number(ctx.characterId) === index;
+    const editor = active ? document.getElementById('character_json_data') : null;
+    const patchJson = (raw) => {
+        const parsed = JSON.parse(raw);
+        if (!parsed.data?.extensions) return card.json_data;
+        parsed.data.extensions.regex_scripts = rules;
+        return JSON.stringify(parsed);
+    };
+    if (card.json_data || live.json_data) {
+        try { live.json_data = patchJson(live.json_data || card.json_data); }
+        catch { live.json_data = card.json_data; }
+    }
+    if (editor) {
+        try { editor.value = patchJson(editor.value || live.json_data) || editor.value; }
+        catch { /* Preserve an unparseable draft. */ }
+    }
+}
+
+async function refreshRegex() {
+    if (S.regexRefreshing || S.scanning || S.busy) return;
+    S.regexRefreshing = true;
+    S.regexRefreshError = '';
+    S.selected.clear();
+    if (root && S.tab === 'regex') renderAll();
+    try {
+        await loadData();
+        S.full.clear();
+        S.scanErrors.clear();
+        await scanCharacters(true);
+    } catch (e) {
+        S.regexRefreshError = e.message;
+    } finally {
+        S.regexRefreshing = false;
+        if (root && S.tab === 'regex') renderAll();
+    }
+}
+
+function regexReadStatus() {
+    if (S.regexRefreshError) return `<div class="d-hint">刷新失败：${esc(S.regexRefreshError)}</div>`;
+    if (S.scanning || S.regexRefreshing) return '<div class="d-hint">正在读取正则及角色卡，列表还未齐全…</div>';
+    const failed = (C().characters || []).filter(c => S.scanErrors.has(c?.avatar));
+    return failed.length ? `<div class="d-hint">有 ${failed.length} 张角色卡未能读取，点「刷新正则」重试。</div>` : '';
+}
+
+// Preserve unrelated edits to the active settings. Imported rules can share an ID across owners.
+function withoutMatchingRules(rules, removed) {
+    const next = [...rules];
+    for (const rule of removed) {
+        const matches = next.map((r, i) => sameRules(r, rule) ? i : -1).filter(i => i >= 0);
+        const byId = rule.id ? next.map((r, i) => r?.id === rule.id ? i : -1).filter(i => i >= 0) : [];
+        if (matches.length === 1) next.splice(matches[0], 1);
+        else if (!matches.length && byId.length === 1) next.splice(byId[0], 1);
+    }
+    return next;
+}
+
+async function planRegex(ids) {
+    const byId = new Map(regexItems().map(r => [r.id, r]));
+    const rows = [...new Set(ids)].map(id => byId.get(id));
+    if (!rows.length || rows.some(r => !r)) throw regexChanged();
+    const groups = new Map();
+    for (const r of rows) {
+        const key = JSON.stringify([r.scope, r.apiId, r.owner]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+    }
+    return {
+        title: `删除${nameList(rows.map(r => r.name), '条正则')}？`,
+        gone: rows.map(r => ({ label: r.name, meta: r.meta })),
+        kept: [], size: 0,
+        note: '只删除所选正则，保留角色卡、聊天记录、预设及其他同名规则。已经写进聊天正文的改变不会撤销。',
+        backup: async (bk) => {
+            rows.forEach((r, i) => bk.add(`正则/${REGEX_SCOPES[r.scope]}/${i + 1}-${safeName(r.name)}.json`, JSON.stringify(r.rule, null, 4)));
+        },
+        run: async (step) => {
+            for (const group of groups.values()) {
+                const [first] = group;
+                const { scope, owner, apiId } = first;
+                const ext = C().extensionSettings;
+                const current = scope === 'global' ? regexList(ext?.regex)
+                    : scope === 'character' ? cardResources(await fetchFullCharacter(owner)).rules : null;
+                const data = scope === 'preset' ? await getJSON('/api/settings/get') : null;
+                const preset = data && collectRegexPresets(data).find(p => p.apiId === apiId && p.name === owner);
+                const rules = current ?? preset?.rules;
+                if (!rules || group.some(r => !sameRules(r.rule, rules[r.index]))) throw regexChanged();
+                const indexes = new Set(group.map(r => r.index));
+                const next = rules.filter((_, i) => !indexes.has(i));
+                step(`正在删除 ${group.length} 条${REGEX_SCOPES[scope]}正则…`);
+                if (scope === 'global') {
+                    const save = settingsSave();
+                    const previous = ext.regex;
+                    ext.regex = next;
+                    try {
+                        await save();
+                        const saved = JSON.parse((await getJSON('/api/settings/get')).settings);
+                        if (!sameRules(saved?.extension_settings?.regex, next)) throw new Error('未能确认全局正则已保存，请刷新后重试。');
+                    } catch (e) {
+                        if (ext.regex === next) ext.regex = previous;
+                        throw e;
+                    }
+                } else if (scope === 'character') {
+                    const response = await post('/api/characters/merge-attributes', {
+                        avatar: owner, data: { extensions: { regex_scripts: next } },
+                    });
+                    if (!response.ok) throw new Error(`角色卡「${owner}」正则保存失败（HTTP ${response.status}）`);
+                    const saved = await fetchFullCharacter(owner);
+                    const actual = cardResources(saved).rules;
+                    updateCardRules(saved, actual);
+                    if (!sameRules(actual, next)) throw new Error(`未能确认角色卡「${owner}」的正则已保存。`);
+                } else {
+                    const manager = (C().getPresetManager || internals.presets?.getPresetManager)?.(apiId);
+                    const isActive = manager?.getSelectedPresetName() === owner;
+                    const liveExtensions = isActive ? manager.getPresetList().settings?.extensions : null;
+                    const liveRules = liveExtensions?.regex_scripts;
+                    const liveNext = Array.isArray(liveRules)
+                        ? sameRules(liveRules, rules) ? next : withoutMatchingRules(liveRules, group.map(r => r.rule)) : null;
+                    const save = liveNext && !sameRules(liveNext, liveRules) ? settingsSave() : null;
+                    const payload = { ...preset.data, extensions: { ...preset.data.extensions, regex_scripts: next } };
+                    // The host sanitizes names before writing; block names that could address a different file.
+                    if (safeName(owner) !== owner || /[\x00-\x1f\x80-\x9f]/.test(owner)
+                        || !owner.trim() || /[. ]$/.test(owner)
+                        || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(owner)
+                        || new TextEncoder().encode(owner + '.json').length > 255) {
+                        throw new Error(`预设「${owner}」的文件名无法安全保存，请先在酒馆重命名。`);
+                    }
+                    const result = await getJSON('/api/presets/save', { name: owner, apiId, preset: payload });
+                    if (result?.name !== owner) throw new Error(`未能确认预设「${owner}」已保存。`);
+                    const savedData = await getJSON('/api/settings/get');
+                    S.regexPresets = collectRegexPresets(savedData);
+                    if (!sameRules(S.regexPresets.find(p => p.name === owner && p.apiId === apiId)?.rules, next)) {
+                        throw new Error(`未能确认预设「${owner}」的正则已保存。`);
+                    }
+                    const cached = manager?.getCompletionPresetByName(owner);
+                    if (save) {
+                        if (manager.getSelectedPresetName() !== owner || liveExtensions.regex_scripts !== liveRules) throw regexChanged();
+                        liveExtensions.regex_scripts = liveNext;
+                        await save();
+                        const saved = JSON.parse((await getJSON('/api/settings/get')).settings);
+                        const settingsKey = { openai: 'oai_settings', textgenerationwebui: 'textgenerationwebui_settings', novel: 'nai_settings', kobold: 'kai_settings' }[apiId];
+                        if (settingsKey && !sameRules(saved?.[settingsKey]?.extensions?.regex_scripts, liveNext)) {
+                            throw new Error(`预设文件已更新，但未能确认当前生效的正则已保存。请刷新并重新选用「${owner}」。`);
+                        }
+                    }
+                    if (cached?.extensions && (cached.extensions !== liveExtensions || !save)) cached.extensions.regex_scripts = next;
+                }
+            }
+        },
+        verify: async () => { await loadData(); return []; }, // Each write is verified above against its owner.
+    };
 }
 
 async function planChats(ids) {
@@ -693,9 +933,10 @@ async function planChars(ids) {
     const worlds = new Set();
     const keptMap = new Map();
     const chatLists = new Map();
-    let size = 0, chatCount = 0, regex = 0, tags = 0;
+    let size = 0, chatCount = 0, regex = 0, helperScripts = 0, tags = 0;
+    let unknownCardResources = false;
     const groups = new Set();
-    const allowed = C().extensionSettings?.character_allowed_regex || [];
+    const allowed = regexList(C().extensionSettings?.character_allowed_regex);
     let allowCount = 0;
 
     await pool(chars, 4, async (c) => {
@@ -708,12 +949,14 @@ async function planChars(ids) {
     });
 
     for (const c of chars) {
-        const f = S.full.get(c.avatar) || {};
+        const f = S.full.get(c.avatar) || (!c.shallow && c.data?.extensions ? cardResources(c) : null);
+        if (!f) unknownCardResources = true;
         size += (Number(c.data_size) || 0) + (Number(c.chat_size) || 0);
         chatCount += chatLists.get(c.avatar).length;
-        regex += f.regex || 0;
+        regex += f?.rules.length || 0;
+        helperScripts += f?.helperScripts || 0;
         if (allowed.includes(c.avatar)) allowCount++;
-        for (const b of [f.world, ...charLoreFor(c.avatar)].filter(Boolean)) {
+        for (const b of [f?.world, ...charLoreFor(c.avatar)].filter(Boolean)) {
             if (!S.worldNames.includes(b)) continue;
             const r = refsAfter.get(b);
             if (r?.length) keptMap.set(b, `还被${r[0]}使用`);
@@ -726,7 +969,8 @@ async function planChars(ids) {
     const gone = [{ label: '角色卡文件', meta: `${chars.length} 张` }];
     if (chatCount) gone.push({ label: `聊天记录 ${chatCount} 个`, meta: fmtSize(chars.reduce((a, c) => a + (Number(c.chat_size) || 0), 0)) });
     for (const w of worlds) gone.push({ label: `世界书「${w}」`, meta: '随卡导入' });
-    if (regex) gone.push({ label: '卡内正则', meta: `${regex} 条` });
+    if (regex || unknownCardResources) gone.push({ label: '卡内局部正则', meta: unknownCardResources ? '随卡删除 · 数量未能完整读取' : `${regex} 条` });
+    if (helperScripts || unknownCardResources) gone.push({ label: '卡内酒馆助手脚本', meta: unknownCardResources ? '随卡删除 · 数量未能完整读取' : `${helperScripts} 个` });
     if (allowCount) gone.push({ label: '正则授权记录', meta: `${allowCount} 条` });
     if (tags) gone.push({ label: '标签关联', meta: `${tags} 个` });
     if (groups.size) gone.push({ label: '从群聊中移出', meta: `${groups.size} 个群` });
@@ -737,6 +981,7 @@ async function planChars(ids) {
     return {
         title: `删除${nameList(chars.map((c) => c.name), '张角色卡')}？`,
         gone, kept, size,
+        note: '卡内局部正则和卡内酒馆助手脚本随卡文件一起移除；全局正则、预设正则和独立脚本库保留。',
         backup: async (bk, step) => {
             for (const c of chars) {
                 step(`备份「${c.name}」`);
@@ -752,14 +997,17 @@ async function planChars(ids) {
             }
         },
         run: async (step) => {
+            if (chars.some(c => c.avatar === currentCharAvatar())) throw new Error('有选中的角色卡正在使用，请切换角色后重新确认。');
+            let allDeleted = true;
             for (const c of chars) {
+                if (c.avatar === currentCharAvatar()) throw new Error('有选中的角色卡正在使用，请切换角色后重新确认。');
                 step(`删除「${c.name}」`);
                 const r = await post('/api/characters/delete', { avatar_url: c.avatar, delete_chats: true });
-                if (!r.ok) continue;
+                if (!r.ok) { allDeleted = false; continue; }
                 await cleanupCharRefs(c.avatar);
                 S.full.delete(c.avatar);
             }
-            for (const w of worlds) {
+            for (const w of allDeleted ? worlds : []) {
                 step(`删除世界书「${w}」`);
                 await deleteWorld(w);
             }
@@ -769,11 +1017,10 @@ async function planChars(ids) {
         },
         verify: async () => {
             const fails = [];
-            const all = await getJSON('/api/characters/all').catch(() => null);
-            if (Array.isArray(all)) {
-                const left = new Set(all.map((x) => x.avatar));
-                for (const c of chars) if (left.has(c.avatar)) fails.push(`角色卡「${c.name}」`);
-            }
+            const all = await getJSON('/api/characters/all');
+            if (!Array.isArray(all)) throw new Error('无法核对剩余角色卡，请刷新后查看。');
+            const left = new Set(all.map((x) => x.avatar));
+            for (const c of chars) if (left.has(c.avatar)) fails.push(`角色卡「${c.name}」`);
             await loadData();
             for (const w of worlds) if (S.worldNames.includes(w)) fails.push(`世界书「${w}」`);
             return fails;
@@ -788,6 +1035,14 @@ async function cleanupCharRefs(avatar) {
     if (Array.isArray(es?.character_allowed_regex)) {
         es.character_allowed_regex = es.character_allowed_regex.filter((x) => x !== avatar);
     }
+    // Helper 4.x uses card avatars; older installs may have stored the filename stem.
+    const withoutCard = (list) => Array.isArray(list)
+        ? list.filter(x => x !== avatar && x !== fileStem(avatar)) : list;
+    const helper = es?.tavern_helper?.script;
+    if (Array.isArray(helper?.enabled?.characters)) helper.enabled.characters = withoutCard(helper.enabled.characters);
+    if (Array.isArray(helper?.popuped?.characters)) helper.popuped.characters = withoutCard(helper.popuped.characters);
+    const legacy = es?.TavernHelper?.script;
+    if (Array.isArray(legacy?.characters_with_scripts)) legacy.characters_with_scripts = withoutCard(legacy.characters_with_scripts);
     const lore = charLoreArr();
     if (lore) {
         const i = lore.findIndex((e) => e.name === fileStem(avatar));
@@ -1171,7 +1426,7 @@ function renderHeader() {
         h.innerHTML = `
             <button class="d-textbtn" data-act="cancel-select">取消</button>
             <div class="d-title-sm">已选 ${S.selected.size} 项</div>
-            <button class="d-textbtn d-accent-text" data-act="select-idle">${S.tab === 'chats' ? '全选可清理' : '全选闲置'}</button>`;
+            <button class="d-textbtn d-accent-text" data-act="select-idle">${['chats', 'regex'].includes(S.tab) ? '全选可清理' : '全选闲置'}</button>`;
     } else {
         const label = TABS.find((t) => t[0] === S.tab)[1];
         const count = S.items.length;
@@ -1207,7 +1462,7 @@ function onHeaderClick(e) {
     if (act === 'enter-select') { S.select = true; renderHeader(); renderList(); renderBar(); }
     if (act === 'cancel-select') { S.select = false; S.selected.clear(); renderHeader(); renderList(); renderBar(); }
     if (act === 'select-idle') {
-        for (const it of S.items) if ((it.idle || S.tab === 'chats') && !it.locked) S.selected.add(it.id);
+        for (const it of S.items) if ((it.idle || ['chats', 'regex'].includes(S.tab)) && !it.locked) S.selected.add(it.id);
         refreshSelection();
     }
 }
@@ -1238,13 +1493,19 @@ function renderToolbar() {
     }
     if (['chars', 'chats'].includes(S.tab)) chips.push(`<button class="d-chip${S.sortSize ? ' is-on' : ''}" data-chip="size">${S.sortSize ? ICON.check : ''}按大小</button>`);
     if (S.tab === 'chats') chips.push('<button class="d-chip" data-chip="refresh-chats">刷新记录</button>');
+    if (S.tab === 'regex') chips.push(`<button class="d-chip" data-chip="refresh-regex"${S.regexRefreshing || S.scanning ? ' disabled' : ''}>刷新正则</button>`);
     tb.innerHTML = `
         ${S.tab === 'chats' ? `<label class="d-chat-filter">角色卡<select aria-label="筛选角色卡"><option value="">全部角色</option>${C().characters.filter(c => c?.avatar).map(c => `<option value="${esc(c.avatar)}"${S.chatAvatar === c.avatar ? ' selected' : ''}>${esc(c.name || c.avatar)}</option>`).join('')}</select></label>` : ''}
+        ${S.tab === 'regex' ? `<label class="d-chat-filter">分类<select aria-label="正则分类"><option value="">全部正则</option>${Object.entries(REGEX_SCOPES).map(([id, label]) => `<option value="${id}"${S.regexScope === id ? ' selected' : ''}>${label}</option>`).join('')}</select></label>` : ''}
         <label class="d-search">${ICON.search}<input type="search" placeholder="搜索" value="${esc(S.search)}"></label>
         ${chips.length ? `<div class="d-chips">${chips.join('')}</div>` : ''}`;
     const input = tb.querySelector('input');
     const characterSelect = tb.querySelector('.d-chat-filter select');
     if (characterSelect) characterSelect.onchange = () => {
+        if (S.tab === 'regex') {
+            S.regexScope = characterSelect.value; S.selected.clear();
+            renderList(); renderHeader(); return;
+        }
         S.chatAvatar = characterSelect.value; S.selected.clear();
         renderList(); renderHeader(); void loadChatFilter();
     };
@@ -1256,6 +1517,7 @@ function renderToolbar() {
         if (c === 'refresh-chats') {
             S.selected.clear(); void loadChatFilter(true);
         }
+        if (c === 'refresh-regex') { void refreshRegex(); return; }
         if (c) { renderToolbar(); renderList(); renderHeader(); }
     };
 }
@@ -1266,15 +1528,16 @@ function renderList() {
     if (!root) return;
     S.items = visibleItems();
     const list = $d('.d-list');
+    const readStatus = S.tab === 'chats' ? chatReadStatus() : S.tab === 'regex' ? regexReadStatus() : '';
     if (!S.items.length) {
         list.className = 'd-list';
-        list.innerHTML = (S.tab === 'chats' ? chatReadStatus() : '') + `<div class="d-empty">${S.search || S.onlyIdle[S.tab] ? '没有符合条件的' : '这里是空的'}</div>`;
+        list.innerHTML = readStatus + `<div class="d-empty">${S.search || S.onlyIdle[S.tab] ? '没有符合条件的' : '这里是空的'}</div>`;
         renderBar();
         return;
     }
     const grid = GRID_TABS[S.tab];
     list.className = `d-list ${grid ? `d-grid ${grid}` : 'd-rows'}${S.select ? ' is-selecting' : ''}`;
-    list.innerHTML = (S.tab === 'chats' ? chatReadStatus() : '') + S.items.map((it) => grid ? gridItem(it) : rowItem(it)).join('')
+    list.innerHTML = readStatus + S.items.map((it) => grid ? gridItem(it) : rowItem(it)).join('')
         + (S.tab === 'chats' ? '<div class="d-hint">按最后消息时间从早到晚排列；大小为聊天文件磁盘占用，不是运行内存。当前窗口受保护。</div>' : '')
         + (S.tab === 'bgs' ? '<div class="d-hint">锁定在某个聊天里的背景检测不到，删前留意。</div>' : '')
         + (!S.select ? '<div class="d-hint">长按任意一项进入多选</div>' : '');
@@ -1432,7 +1695,7 @@ function detailLines(it, tab = S.tab) {
         else {
             lines.push(['绑定世界书', f.world || '无']);
             if (lore.length) lines.push(['附加世界书', lore.join('、')]);
-            lines.push(['卡内正则', f.regex ? `${f.regex} 条` : '无']);
+            lines.push(['卡内局部正则', `${f.rules.length} 条`], ['卡内酒馆助手脚本', `${f.helperScripts} 个`]);
         }
         const groups = (C().groups || []).filter((g) => g.members?.includes(it.id)).map((g) => g.name);
         if (groups.length) lines.push(['所在群聊', groups.join('、')]);
@@ -1445,6 +1708,10 @@ function detailLines(it, tab = S.tab) {
         lines.push(['所属角色', it.character], ['聊天文件', it.file], ['最后消息时间', chatTimeText(it.time)], ['文件占用', chatSizeText(it)]);
         if (it.count != null) lines.push(['消息条数', String(it.count)]);
         lines.push(['结绳记忆', '聊天内的注入记忆随文件删除；世界书中的总结保留']);
+    }
+    if (tab === 'regex') {
+        lines.push(['范围', REGEX_SCOPES[it.scope]], ['状态', it.rule.disabled ? '已停用' : '规则未停用']);
+        if (it.ownerLabel) lines.push(['所属资源', it.ownerLabel]);
     }
     if (tab === 'personas') {
         const pu = powerUser();
@@ -1545,7 +1812,9 @@ function openDetail(it) {
         <div class="d-detail-head">${thumb}<div><div class="d-sheet-title">${esc(it.name)}</div><div class="d-sub">${esc(it.meta)}</div></div></div>
         <div class="d-card">${detailLines(it, tab).map(([k, v]) => `<div class="d-kv"><span>${esc(k)}</span><span class="d-kv-v"${tab === 'worlds' && k === '条目' ? ' data-world-count' : ''}>${esc(v)}</span></div>`).join('')}</div>
         ${tab === 'chars' ? '<button class="d-btn d-btn-ghost d-chat-entry" data-act="character-chats">清理这张卡的聊天记录</button>' : ''}
-        ${tab === 'personas' ? personaPreview(it.id) : tab === 'worlds' ? '<div class="d-detail-preview"></div>' : ''}
+        ${tab === 'personas' ? personaPreview(it.id) : tab === 'worlds' ? '<div class="d-detail-preview"></div>' : tab === 'regex' ? `
+            <div class="d-card d-preview-card"><div class="d-card-label">查找</div>${previewText(it.rule.findRegex, '没有查找内容')}</div>
+            <div class="d-card d-preview-card"><div class="d-card-label">替换</div>${previewText(it.rule.replaceString, '替换为空')}</div>` : ''}
         ${it.locked ? `<div class="d-note">${esc(it.locked)}</div>` : ''}`);
     sheet.onclick = (e) => {
         const act = e.target.closest('[data-act]')?.dataset.act;
@@ -1558,6 +1827,10 @@ function openDetail(it) {
 
 async function openConfirm(ids) {
     if (S.busy) return;
+    if (S.tab === 'regex' && S.regexRefreshing) {
+        toast('正在刷新正则，请稍等');
+        return;
+    }
     if (S.tab === 'chars' && S.scanning) {
         toast('还在清点引用，稍等几秒');
         return;
@@ -1634,12 +1907,12 @@ async function execute(plan, withBackup) {
         return;
     }
     S.busy = false;
-    const needReload = ['themes', 'presets', 'bgs', 'personas'].includes(S.tab);
+    const needReload = ['themes', 'presets', 'bgs', 'personas', 'regex'].includes(S.tab);
     const ok = fails.length === 0;
     const res = showSheet(`
         <div class="d-sheet-title">${ok ? '已经删干净了' : `有 ${fails.length} 项没删掉`}</div>
         ${ok ? '' : `<div class="d-card">${fails.map((f) => `<div class="d-line"><span class="d-dot d-dot-keep">${ICON.lock}</span><span class="d-line-label">${esc(f)}</span></div>`).join('')}</div>`}
-        ${needReload ? '<div class="d-note">酒馆里的下拉菜单要刷新页面后才会同步。</div>' : ''}
+        ${needReload ? `<div class="d-note">${S.tab === 'regex' ? '刷新页面后，酒馆自带的正则列表和聊天显示才会同步。' : '酒馆里的下拉菜单要刷新页面后才会同步。'}</div>` : ''}
         <div class="d-actions">
             ${needReload ? '<button class="d-btn d-btn-ghost" data-act="reload">刷新页面</button>' : ''}
             <button class="d-btn d-btn-accent d-grow" data-act="done">完成</button>
