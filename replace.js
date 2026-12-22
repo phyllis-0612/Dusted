@@ -91,6 +91,25 @@ function worldInput(raw, wi) {
             ids.add(id);
         });
         raw = clone(wi.convertCharacterBook(clone(raw)));
+        // 1.20 的转换器保留来源数据，但扫描器只检查独立条目的 characterFilter。
+        // 按条目 ID 复制，不按显示顺序套用。旧式对象交给酒馆加载时迁移。
+        if (wi.newWorldInfoEntryDefinition?.characterFilter?.type === 'array') {
+            entries.forEach((entry, i) => {
+                const filter = entry.character_filter ?? entry.characterFilter
+                    ?? entry.extensions?.character_filter ?? entry.extensions?.characterFilter;
+                if (filter == null) return;
+                const target = raw.entries?.[entry.id ?? i];
+                check(object(target), '卡内世界书筛选条件无法对应到目标条目。');
+                if (target.characterFilter != null && (!Array.isArray(target.characterFilter) || target.characterFilter.length)) return;
+                const valid = Array.isArray(filter)
+                    ? filter.every(f => object(f) && ['character', 'tag', 'persona'].includes(f.type)
+                        && typeof f.name === 'string' && (['oneOf', 'required', 'excluded'].includes(f.state)
+                            || (f.state == null && typeof f.exclude === 'boolean')))
+                    : object(filter) && (Array.isArray(filter.names) || Array.isArray(filter.tags));
+                check(valid, '卡内世界书的角色或人设筛选格式异常，请核对源文件。');
+                target.characterFilter = clone(filter);
+            });
+        }
     }
     check(object(raw?.entries), '请使用酒馆导出的世界书 JSON。');
     for (const [key, e] of Object.entries(raw.entries)) {

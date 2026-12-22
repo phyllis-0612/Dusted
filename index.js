@@ -1,5 +1,5 @@
 // 拂尘 · Dusted — 酒馆批量清理插件
-// 兼容 SillyTavern 1.14 – 1.19
+// 兼容 SillyTavern 1.14 – 1.20
 
 const DAY = 86400000;
 const IDLE_DAYS = 90;

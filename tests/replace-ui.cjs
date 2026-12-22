@@ -4,10 +4,16 @@ const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
+const filters = [
+    {type:'persona', name:'local.png', state:'required'},
+    {type:'character', name:'old', state:'excluded'},
+    {type:'tag', name:'night', state:'oneOf'},
+];
 const newCard = {
     spec: 'chara_card_v2', data: {
         name: '新版', description: '新设定', first_mes: '新开场白',
-        character_book: { name: '外来书名', entries: [{ id: 0, keys: ['猫'], content: '新的世界', enabled: true }] },
+        character_book: { name: '外来书名', entries: [{ id: 0, keys: ['猫'], content: '新的世界', enabled: true, character_filter: filters },
+            { id: 17, keys: ['云'], content: '第二条', enabled: true, extensions: { character_filter: [filters[1]] } }] },
         extensions: { world: '不可覆盖', fav: false, regex_scripts: [{ scriptName: '新正则' }], tavern_helper: { scripts: [{id:'new'}] } },
     }, avatar: 'other.png', chat: 'other',
 };
@@ -75,7 +81,10 @@ async function run(browser) {
     });
     await page.addScriptTag({ url:'http://dusted.test/ext/index.js', type:'module' });
     await page.evaluate(async () => {
-        plugin.internals.wi = { worldInfoCache:new Map(), convertCharacterBook:b=>({entries:{0:{uid:0,key:b.entries[0].keys,content:b.entries[0].content}}}) };
+        plugin.internals.wi = {
+            worldInfoCache:new Map(), newWorldInfoEntryDefinition:{characterFilter:{type:'array'}},
+            convertCharacterBook:b=>({entries:Object.fromEntries(b.entries.map(e=>[e.id,{uid:e.id,key:e.keys,content:e.content}]))}),
+        };
         await plugin.openPanel();
     });
     const tap = sel => page.locator(sel).tap();
@@ -122,6 +131,10 @@ async function run(browser) {
         assert.equal(result.card.data.character_book.entries[0].content,'新的世界');
         assert.equal(result.worlds.原书.entries[0].content,'旧条目');
         assert.equal(result.worlds[result.card.data.extensions.world].entries[0].content,'新的世界');
+        const linked = result.worlds[result.card.data.extensions.world].entries;
+        assert.deepEqual(linked[0].characterFilter, filters);
+        assert.deepEqual(linked[17].characterFilter, [filters[1]]);
+        console.log('PASS: 1.20 character, tag and persona filters survive embedded book conversion by entry ID');
         assert.equal(result.body.avatar_url,'old.png');
         assert.equal('avatar' in result.body,false);
         assert.equal('file' in result.body,false);
@@ -139,7 +152,7 @@ async function run(browser) {
         },{name:'PNG 设定',description:'来自 PNG',extensions:{regex_scripts:[]}});
         await select('chars',Buffer.from(encoded),true);
         await apply();
-        assert.deepEqual(await page.evaluate(()=>[card.data.name,card.data.extensions.regex_scripts.length,card.data.character_book.entries.length]),['PNG 设定',0,1]);
+        assert.deepEqual(await page.evaluate(()=>[card.data.name,card.data.extensions.regex_scripts.length,card.data.character_book.entries.length]),['PNG 设定',0,2]);
         await finish();
         console.log('PASS: PNG text import, explicit empty regex list and preservation of omitted book');
 
