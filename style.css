@@ -777,3 +777,26 @@ html body #dusted-root .d-tab {
     html body #dusted-root .d-titles { flex-direction: row; align-items: center; gap: 8px; }
     html body #dusted-root .d-toolbar { padding-block: 4px; gap: 4px; }
 }
+
+/* 原位替换预览 */
+html body #dusted-root .d-source { padding-block: 12px; gap: 5px; font-size: 14px; }
+html body #dusted-root .d-options { flex: none; }
+html body #dusted-root .d-replace-row {
+    display: flex; align-items: center; gap: 12px; min-height: 44px;
+    padding: 8px 0; cursor: pointer; font-size: 14px; line-height: 1.5;
+}
+html body #dusted-root .d-replace-row + .d-replace-row { border-top: 1px solid var(--d-line); }
+html body #dusted-root .d-replace-row input {
+    appearance: auto; width: 20px; height: 20px; flex: none; margin: 0; accent-color: var(--d-accent);
+}
+html body #dusted-root .d-replace-row small { display: block; color: var(--d-muted) !important; }
+html body #dusted-root .d-book-mode[hidden] { display: none !important; }
+html body #dusted-root .d-book-mode select {
+    display: block; width: 100%; font-size: 16px; margin-block: 6px; height: 42px; padding: 0 8px;
+    border-radius: 10px; border: 1px solid var(--d-border); color: var(--d-text) !important; background: var(--d-input-bg) !important;
+}
+html body #dusted-root .d-replace-actions { position: sticky; bottom: -16px; padding: 10px 0; background: var(--d-sheet) !important; flex: none; }
+@media (max-width: 360px) {
+    html body #dusted-root .d-detail-actions { gap: 5px; }
+    html body #dusted-root .d-detail-actions .d-btn { font-size: 14px; padding-inline: 2px; }
+}

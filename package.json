@@ -1,12 +1,12 @@
 {
   "name": "dusted",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "scripts": {
     "test": "npm run test:unit && npm run test:dom && npm run test:ui",
     "test:unit": "node --test tests/chat-files.test.cjs",
     "test:dom": "node --test tests/chat-dom.test.cjs",
-    "test:ui": "node tests/delete-ui.cjs"
+    "test:ui": "node tests/delete-ui.cjs && node tests/replace-ui.cjs"
   },
   "devDependencies": {
     "playwright": "1.62.1",

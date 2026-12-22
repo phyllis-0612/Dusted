@@ -474,8 +474,8 @@ function chatLock(record) {
     return chatStem(current) === chatStem(record.file) ? '当前正在打开的聊天，请切换窗口后再删除' : '';
 }
 
-async function readCharacterChats(avatar) {
-    const data = await getJSON('/api/characters/chats', { avatar_url: avatar });
+async function readCharacterChats(avatar, simple = false) {
+    const data = await getJSON('/api/characters/chats', { avatar_url: avatar, ...(simple ? { simple: true } : {}) });
     if (!data || typeof data !== 'object' || data.error) throw new Error('未能读取聊天目录，可能尚未创建聊天；请刷新重试');
     const values = Array.isArray(data) ? data : Object.values(data);
     const records = new Map();
@@ -1024,7 +1024,7 @@ async function planChars(ids) {
 
     const unreadable = [];
     await pool(chars, 4, async c => {
-        try { chatLists.set(c.avatar, await readCharacterChats(c.avatar)); }
+        try { chatLists.set(c.avatar, await readCharacterChats(c.avatar, true)); }
         catch { unreadable.push(c.name || c.avatar); }
     });
     if (unreadable.length) throw new Error(`无法读取「${unreadable.join('、')}」的聊天目录，已停止删卡。请刷新后重试。`);
@@ -1947,12 +1947,44 @@ function detailFields(it, tab) {
     return detailLines(it, tab).map(([k, v]) => `<div class="d-kv"><span>${esc(k)}</span><span class="d-kv-v"${tab === 'worlds' && k === '条目' ? ' data-world-count' : ''}>${esc(v)}</span></div>`).join('');
 }
 
+function pickReplacement(tab, item, origin) {
+    if (S.busy || S.regexRefreshing || S.scanning || S.counting) return toast('正在清点资源，请稍后再替换');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = tab === 'chars' ? '.json,.png,application/json,image/png' : '.json,application/json';
+    input.hidden = true;
+    origin.appendChild(input);
+    input.oncancel = () => input.remove();
+    input.onchange = async () => {
+        const file = input.files?.[0];
+        input.remove();
+        if (!file || !root?.contains(origin) || $d('.d-sheet-wrap').hidden || S.busy) return;
+        const marker = showSheet('<div class="d-sheet-title">正在读取替换文件…</div>').querySelector('.d-sheet-title');
+        const active = () => root?.contains(marker) && !$d('.d-sheet-wrap').hidden;
+        try {
+            const { preview } = await import('./replace.js');
+            if (active()) await preview({
+                S, C, internals, getJSON, post, collectPresets, collectRegexPresets, fetchFullCharacter,
+                currentCharAvatar, cardResources, esc, showSheet, hideSheet, Backup, renderAll, finish,
+            }, tab, item, file, active);
+        } catch (e) {
+            if (!active()) return;
+            showSheet('<div class="d-sheet-title">无法替换</div><div class="d-note">' + esc(e.message)
+                + '</div><button class="d-btn d-btn-ghost" data-act="close">关闭</button>').onclick = ev => {
+                if (ev.target.closest('[data-act="close"]')) hideSheet();
+            };
+        }
+    };
+    input.click();
+}
+
 function openDetail(it) {
     const tab = S.tab;
     const thumb = it.thumb ? `<img class="d-detail-img d-detail-${tab}" src="${esc(it.thumb)}" alt="">` : '';
     const sheet = showSheet(`
         <div class="d-actions d-detail-actions">
             <button class="d-btn d-btn-ghost" data-act="close">关闭</button>
+            ${['chars', 'presets', 'worlds'].includes(tab) ? '<button class="d-btn d-btn-accent" data-act="replace">替换</button>' : ''}
             <button class="d-btn d-btn-ghost" data-act="backup">仅备份</button>
             <button class="d-btn d-btn-danger" data-act="delete" ${it.locked ? 'disabled' : ''}>删除</button>
         </div>
@@ -1967,6 +1999,7 @@ function openDetail(it) {
         const act = e.target.closest('[data-act]')?.dataset.act;
         if (act === 'close') hideSheet();
         if (act === 'character-chats' && tab === 'chars') showChats(it.id);
+        if (act === 'replace') pickReplacement(tab, it, sheet.querySelector('.d-detail-head'));
         if (act === 'backup') void backupOnly([it.id]);
         if (act === 'delete' && !it.locked) openConfirm([it.id]);
     };
