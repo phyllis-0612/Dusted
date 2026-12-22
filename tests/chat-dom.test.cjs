@@ -370,3 +370,103 @@ test('删卡确认列出内置资源，删除成功才清对应授权，共享�
     assert.deepEqual(es.regex, [h.global, h.otherRule]);
     assert.equal(h.presets.Test.extensions.regex_scripts.length, 2);
 });
+
+test('长列表分批显示，搜索覆盖未展开的角色，筛选移除隐藏选择，切换视图后记住偏好', async t => {
+    const h = await setup(t), { w, click, $ } = h;
+    h.chars.push(...Array.from({length: 120}, (_, i) => ({ avatar: i + '.png', name: '新角色' + i, data: { extensions: {} } })));
+    w.plugin.renderAll();
+    const count = () => w.document.querySelectorAll('.d-item').length;
+    assert.equal(count(), 60);
+    click('[data-more]');
+    assert.equal(count(), 120);
+    click('[data-act="enter-select"]');
+    click('[data-act="select-idle"]');
+    assert.equal(w.plugin.S.selected.size, 121);
+    assert.equal(w.plugin.S.selected.has('a.png'), false);
+    const input = $('.d-search input');
+    input.value = '新角色119';
+    input.dispatchEvent(new w.Event('input'));
+    assert.equal(count(), 1);
+    assert.deepEqual([...w.plugin.S.selected], ['119.png']);
+    click('[data-clear]');
+    assert.equal(count(), 60);
+    click('[data-act="clear-selection"]');
+    assert.equal(w.plugin.S.selected.size, 0);
+    click('[data-chip="view"]');
+    assert.ok($('.d-row img'));
+    w.plugin.closePanel();
+    await w.plugin.openPanel();
+    assert.ok($('.d-row img'));
+});
+
+test('打开面板不下载简略卡和世界书正文，引用不完整时不自动勾选或连删世界书', async t => {
+    const h = await setup(t), { w, click, $, wait, ctx } = h;
+    w.plugin.closePanel();
+    h.chars[0].shallow = true;
+    h.chars[1].data.extensions.world = '档案';
+    await w.plugin.openPanel();
+    w.plugin.S.worldNames = ['档案', '另一本'];
+    assert.equal(h.calls.some(c => c.url === '/api/characters/get'), false);
+    click('[data-tab="worlds"]');
+    await wait(() => !w.plugin.S.scanning);
+    assert.equal(h.calls.some(c => c.url === '/api/worldinfo/get'), false);
+    assert.match($('.d-list').textContent, /引用待核实/);
+    click('[data-act="enter-select"]');
+    click('[data-act="select-idle"]');
+    assert.equal(w.plugin.S.selected.size, 0);
+    click('[data-tab="chars"]');
+    click('[data-id="b.png"]');
+    click('.d-sheet [data-act="delete"]');
+    await wait(() => !!$('.d-sheet [data-act="go"]'));
+    assert.match($('.d-sheet').textContent, /无法排除其他引用/);
+    ctx.saveSettingsDebounced = () => {};
+    click('.d-sheet [data-act="go"]');
+    await wait(() => !!$('.d-sheet [data-act="done"]'));
+    assert.equal(h.calls.filter(c => c.url === '/api/characters/delete').length, 1);
+    assert.equal(h.calls.some(c => c.url === '/api/worldinfo/delete'), false);
+});
+
+test('删卡时目录读取失败必须中止，不能按无聊天处理', async t => {
+    const h = await setup(t);
+    h.failRead = true;
+    h.click('[data-id="b.png"]');
+    h.click('.d-sheet [data-act="delete"]');
+    await h.wait(() => /清点失败/.test(h.$('.d-sheet-title').textContent));
+    assert.equal(h.$('.d-sheet [data-act="go"]'), null);
+    assert.equal(h.calls.some(c => c.url.endsWith('/delete')), false);
+});
+
+test('关闭再打开面板，过期的加载和删除确认响应不能覆盖新面板', async t => {
+    const h = await setup(t), { w, click, $ } = h;
+    const { openPanel, closePanel } = w.plugin;
+    const orig = w.fetch;
+    let release;
+    const delay = url => {
+        w.fetch = (request, opts) => request === url
+            ? new Promise(resolve => { release = () => resolve(orig(request, opts)); })
+            : orig(request, opts);
+    };
+    closePanel();
+    delay('/api/settings/get');
+    const previous = openPanel();
+    closePanel();
+    w.fetch = orig;
+    await openPanel();
+    const first = $('.d-item');
+    release();
+    await previous;
+    assert.equal($('.d-item'), first);
+    delay('/api/characters/chats');
+    click('[data-id="b.png"]');
+    click('.d-sheet [data-act="delete"]');
+    await h.wait(() => h.calls.some(c => c.url === '/api/settings/get') && /正在清点/.test($('.d-sheet').textContent));
+    await new Promise(r => setTimeout(r, 0));
+    closePanel();
+    w.fetch = orig;
+    await openPanel();
+    click('[data-id="a.png"]');
+    release();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal($('.d-sheet-title').textContent, '角色 A');
+    assert.equal($('.d-sheet [data-act="go"]'), null);
+});

@@ -274,7 +274,7 @@ async function assertDetailActionsReachable(page) {
                 chatFiles['other.png']=[{file_name:'old.jsonl',file_size:'1 MB',last_mes:'2021-01-02T03:04:00Z',chat_items:5}];
                 testDusted.S.tab='chars';testDusted.renderAll();
             });
-            await click(page,'.d-item',mobile);
+            await click(page,'.d-item[data-id="test.png"]',mobile);
             await click(page,'[data-act="character-chats"]',mobile);
             await page.waitForFunction(()=>testDusted.S.chatLists.has('test.png'));
             assert.equal(await page.locator('.d-item').count(),2);
@@ -306,6 +306,43 @@ async function assertDetailActionsReachable(page) {
             await page.screenshot({path:path.join(pluginRoot,`work/chats-${mobile?'mobile':'desktop'}.png`)});
             console.log(`PASS: ${mobile?'mobile touch':'desktop'} chat filter, dates, sizes, current protection and multi-character batch deletion`);
             await page.close();
+        }
+        {
+            const {page,errors}=await setup(browser,pluginRoot,true,true);
+            await page.setViewportSize({width:320,height:640});
+            assert.equal(await page.locator('.d-tabs').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+            await page.locator('[data-tab="worlds"]').tap();
+            assert.equal(await page.evaluate(()=>calls.filter(c=>c.url==='/api/worldinfo/get').length),0);
+            await page.locator('[data-chip="count-worlds"]').tap();
+            await page.getByText(/0 条目/).waitFor();
+            assert.equal(await page.evaluate(()=>calls.filter(c=>c.url==='/api/worldinfo/get').length),1);
+            await page.evaluate(()=>{
+                window.activeCharacterId=0;window.activeChatId='current';
+                chatFiles['test.png']=[{file_name:'current.jsonl'},{file_name:'old.jsonl'}];
+            });
+            await page.locator('[data-tab="chats"]').tap();
+            await page.locator('.d-item').filter({hasText:'current'}).tap();
+            assert.equal(await page.locator('.d-sheet [data-act="delete"]').isDisabled(), true);
+            for(const selector of ['.d-sheet', '.d-bar']) {
+                if(selector==='.d-bar') {
+                    await page.locator('[data-act="enter-select"]').tap();
+                    await page.locator('[data-act="select-idle"]').tap();
+                }
+                assert.ok(await page.locator(selector).evaluate(el=>el.scrollWidth<=el.clientWidth));
+                const pending=page.waitForEvent('download');
+                await page.locator(selector+' [data-act="backup"]').tap();
+                const download=await pending;
+                const zip=fs.readFileSync(await download.path());
+                assert.equal(zip.readUInt32LE(0),0x04034b50);
+                assert.ok(zip.includes('聊天记录/test.png/'+(selector==='.d-sheet'?'current':'old')+'.jsonl'));
+                assert.ok(zip.includes('autoSummaryAdv_v1'));
+                await page.locator('.d-sheet [data-act="close"]').tap();
+            }
+            assert.equal(await page.evaluate(()=>calls.some(c=>c.url.endsWith('/delete'))),false);
+            assert.equal(await page.evaluate(()=>localStorage.getItem('dusted-backup')),'off');
+            assert.deepEqual(errors,[]);
+            await page.close();
+            console.log('PASS: compact tabs, optional world counts and ZIP-only export for protected and selected chats');
         }
     } finally {await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
