@@ -1,6 +1,6 @@
 {
   "name": "dusted",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "scripts": {
     "test": "npm run test:unit && npm run test:dom && npm run test:ui",
